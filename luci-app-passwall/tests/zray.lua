@@ -143,28 +143,27 @@ check(relay.sni == "example.com", "relay override must preserve original SNI")
 
 -- Execute the actual VLESS subscription parser without update/lock side effects.
 -- Keep its surrounding dependencies minimal so the Zray-only case is exercised.
-local file = assert(io.open("root/usr/share/passwall/subscribe.lua"))
-local source = file:read("*a"); file:close()
-local helper = assert(source:match("local function parse_host_port(.-)\nend"))
-source = assert(source:match("local function processData(.-)\nlocal function curl"))
+local function read(path)
+	local file = assert(io.open(path))
+	local source = file:read("*a")
+	file:close()
+	return source
+end
+local api_source = read("luasrc/passwall/api.lua")
+local function api_function(name)
+	local body = assert(api_source:match("\nfunction " .. name .. "(%(.-\nend)"))
+	return assert(loadstring("return function" .. body))()
+end
+local source = read("root/usr/share/passwall/subscribe.lua")
+local parser = assert(source:match("(local function parse_node_url.-)\nlocal function curl"))
 local env = setmetatable({
 	DEFAULT_VLESS_TYPE = "zray", DEFAULT_ALLOWINSECURE = true,
 	has_zray = true, core_has = {zray = true}, log = function() end,
-	UrlDecode = function(s) return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)) end,
-	split = function(s, delimiter)
-		local values, pos = {}, 1
-		s = s or ""
-		while true do
-			local first, last = s:find(delimiter, pos)
-			if not first then values[#values + 1] = s:sub(pos); break end
-			values[#values + 1] = s:sub(pos, first - 1)
-			pos = last + 1
-		end
-		return values
-	end,
-	api = {is_ipv6addrport = function() return false end}
+	UrlDecode = api_function("UrlDecode"),
+	split = api_function("split"),
+	api = {parseURL = api_function("parseURL")}
 }, {__index = _G})
-local loader = assert(loadstring("local function parse_host_port" .. helper .. "\nend\nreturn function" .. source))
+local loader = assert(loadstring(parser .. "\nreturn processData"))
 setfenv(loader, env)
 local parse = loader()
 local prefix = "00000000-0000-0000-0000-000000000000@127.0.0.1:443?"
