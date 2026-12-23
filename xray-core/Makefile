@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=xray-core
-PKG_VERSION:=26.11.9
-PKG_RELEASE:=2
+PKG_VERSION:=26.12.22
+PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/XTLS/Xray-core/tar.gz/v$(PKG_VERSION)?
-PKG_HASH:=d5a47bed1b85e1cdfe3cb2f88a02e2db7144f0f8bee541d20b84fafa8fdf6c8d
+PKG_HASH:=afc60fed6a42fe60e9206ebf29a3137a84367ab7df68c9e99dee5acbd8e9152f
 
 PKG_MAINTAINER:=Tianling Shen <cnsztl@immortalwrt.org>
 PKG_LICENSE:=MPL-2.0 BSD-3-Clause
@@ -21,9 +21,7 @@ PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_xray-core_INCLUDE_LITE
 GO_PKG:=github.com/xtls/xray-core
 GO_PKG_BUILD_PKG:=github.com/xtls/xray-core/main
 GO_PKG_TAGS+=$(if $(CONFIG_PACKAGE_xray-core_INCLUDE_LITE),xray_lite)
-GO_PKG_LDFLAGS_X:= \
-	$(GO_PKG)/core.build=OpenWrt \
-	$(GO_PKG)/core.version=$(PKG_VERSION)
+GO_PKG_LDFLAGS_X:=$(GO_PKG)/core.build=OpenWrt
 
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/golang/golang-package.mk

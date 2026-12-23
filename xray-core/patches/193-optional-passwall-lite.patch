@@ -3,78 +3,14 @@ Subject: [PATCH] add optional xray_lite client distribution for Passwall
 Keep the upstream data plane, JSON builders and socket options for SOCKS,
 REDIRECT/TPROXY, VLESS RAW/TLS/REALITY Vision, freedom and blackhole.
 Retain upstream SOCKS HTTP fallback and VLESS reverse proxy implementations.
-Use build tags to exclude unused config builders and runtime registries.
-Split hidden Hysteria, Lua, gRPC credentials, ECH DNS and YAML/TOML
-out of the lite client. Reject omitted features explicitly. Default builds
-retain the complete upstream features. The existing ARM64 EIP93
+Use build tags to select proxy constructors, transports, optional apps and
+config builders. Share the core lifecycle, VLESS security checks and native
+multiplex settings between both builds. Keep the full CLI, Lua, gRPC, ECH
+and YAML/TOML support in the default build. The existing ARM64 EIP93
 standard-library overlay remains independent.
 
-diff --git a/app/proxyman/inbound/transport_full.go b/app/proxyman/inbound/transport_full.go
-new file mode 100644
-index 0000000..6462334
---- /dev/null
-+++ b/app/proxyman/inbound/transport_full.go
-@@ -0,0 +1,17 @@
-+//go:build !xray_lite
-+
-+package inbound
-+
-+import (
-+	"context"
-+	"github.com/xtls/xray-core/proxy"
-+	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
-+	"github.com/xtls/xray-core/transport/internet/hysteria"
-+)
-+
-+func inboundTransportContext(ctx context.Context, p proxy.Inbound) context.Context {
-+	if v, ok := p.(*hysteria_proxy.Server); ok {
-+		return hysteria.ContextWithValidator(ctx, v.HysteriaInboundValidator())
-+	}
-+	return ctx
-+}
-diff --git a/app/proxyman/inbound/transport_lite.go b/app/proxyman/inbound/transport_lite.go
-new file mode 100644
-index 0000000..0031651
---- /dev/null
-+++ b/app/proxyman/inbound/transport_lite.go
-@@ -0,0 +1,10 @@
-+//go:build xray_lite
-+
-+package inbound
-+
-+import (
-+	"context"
-+	"github.com/xtls/xray-core/proxy"
-+)
-+
-+func inboundTransportContext(ctx context.Context, _ proxy.Inbound) context.Context { return ctx }
-diff --git a/app/proxyman/inbound/worker.go b/app/proxyman/inbound/worker.go
-index 4a3bb6d..80070f7 100644
---- a/app/proxyman/inbound/worker.go
-+++ b/app/proxyman/inbound/worker.go
-@@ -18,9 +18,7 @@ import (
- 	"github.com/xtls/xray-core/features/routing"
- 	"github.com/xtls/xray-core/features/stats"
- 	"github.com/xtls/xray-core/proxy"
--	hysteria_proxy "github.com/xtls/xray-core/proxy/hysteria"
- 	"github.com/xtls/xray-core/transport/internet"
--	"github.com/xtls/xray-core/transport/internet/hysteria"
- 	"github.com/xtls/xray-core/transport/internet/stat"
- 	"github.com/xtls/xray-core/transport/internet/tcp"
- 	"github.com/xtls/xray-core/transport/internet/udp"
-@@ -134,9 +132,7 @@ func (w *tcpWorker) Proxy() proxy.Inbound {
- func (w *tcpWorker) Start() error {
- 	ctx := context.Background()
- 
--	if v, ok := w.proxy.(*hysteria_proxy.Server); ok {
--		ctx = hysteria.ContextWithValidator(ctx, v.HysteriaInboundValidator())
--	}
-+	ctx = inboundTransportContext(ctx, w.proxy)
- 
- 	hub, err := internet.ListenTCP(ctx, w.address, w.port, w.stream, func(conn stat.Connection) {
- 		go w.callback(conn)
 diff --git a/app/router/lua.go b/app/router/lua.go
-index fd808f7..51ab42e 100644
+index af7eb33..73559cc 100644
 --- a/app/router/lua.go
 +++ b/app/router/lua.go
 @@ -1,3 +1,5 @@
@@ -84,7 +20,7 @@ index fd808f7..51ab42e 100644
  
  import (
 diff --git a/app/router/lua_benchmark_test.go b/app/router/lua_benchmark_test.go
-index a1424ce..336aece 100644
+index 0ccead4..ad08700 100644
 --- a/app/router/lua_benchmark_test.go
 +++ b/app/router/lua_benchmark_test.go
 @@ -1,3 +1,5 @@
@@ -94,7 +30,7 @@ index a1424ce..336aece 100644
  
  import (
 diff --git a/app/router/lua_test.go b/app/router/lua_test.go
-index bf71e56..144425d 100644
+index d23a009..9cb1347 100644
 --- a/app/router/lua_test.go
 +++ b/app/router/lua_test.go
 @@ -1,3 +1,5 @@
@@ -103,8 +39,323 @@ index bf71e56..144425d 100644
  package router
  
  import (
+diff --git a/app/router/router_script_test.go b/app/router/router_script_test.go
+new file mode 100644
+index 0000000..7d498c5
+--- /dev/null
++++ b/app/router/router_script_test.go
+@@ -0,0 +1,147 @@
++//go:build !xray_lite
++
++package router_test
++
++import (
++	"context"
++	stdnet "net"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	wireDNS "github.com/miekg/dns"
++	"github.com/xtls/xray-core/app/dispatcher"
++	appdns "github.com/xtls/xray-core/app/dns"
++	"github.com/xtls/xray-core/app/proxyman"
++	. "github.com/xtls/xray-core/app/router"
++	routing_session "github.com/xtls/xray-core/app/router/session"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/common/session"
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/proxy/freedom"
++)
++
++func writeIntegrationRouteScript(t *testing.T, script string) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "route.lua")
++	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func TestRouterScriptDNSDispatcherReentry(t *testing.T) {
++	conn, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := conn.LocalAddr().(*stdnet.UDPAddr).Port
++	ready, stopped := make(chan struct{}), make(chan error, 1)
++	var queries atomic.Int32
++	server := &wireDNS.Server{
++		PacketConn: conn,
++		NotifyStartedFunc: func() {
++			close(ready)
++		},
++		Handler: wireDNS.HandlerFunc(func(w wireDNS.ResponseWriter, query *wireDNS.Msg) {
++			queries.Add(1)
++			response := new(wireDNS.Msg).SetReply(query)
++			for _, question := range query.Question {
++				if question.Name == "nested.example." && question.Qtype == wireDNS.TypeA {
++					response.Answer = append(response.Answer, &wireDNS.A{
++						Hdr: wireDNS.RR_Header{Name: question.Name, Rrtype: wireDNS.TypeA, Class: wireDNS.ClassINET, Ttl: 60},
++						A:   stdnet.IP{127, 0, 0, 7},
++					})
++				}
++			}
++			if err := w.WriteMsg(response); err != nil {
++				t.Error(err)
++			}
++		}),
++	}
++	go func() { stopped <- server.ActivateAndServe() }()
++	defer func() {
++		server.Shutdown()
++		select {
++		case err := <-stopped:
++			if err != nil {
++				t.Error(err)
++			}
++		case <-time.After(3 * time.Second):
++			t.Error("DNS server did not stop")
++		}
++	}()
++	select {
++	case <-ready:
++	case err := <-stopped:
++		t.Fatalf("DNS server startup: %v", err)
++	case <-time.After(3 * time.Second):
++		t.Fatal("DNS server did not start")
++	}
++
++	dnsScript := writeIntegrationRouteScript(t, `
++local server = require("xray.dns").Servers[1]
++function HandleDNSQuery(domain, ipv4, ipv6, fake)
++    return server:Query(domain, ipv4, ipv6, fake)
++end`)
++	routerScript := writeIntegrationRouteScript(t, `
++local router = require("xray.router")
++local dns = require("xray.dns")
++local matcher = require("xray.geodata").BuildIPMatcher("127.0.0.7")
++local active = false
++function HandleRoute(ctx, inbound, sourcePort, targetPort, localPort, domain, network,
++    protocol, user, vlessRoute, skipDNSResolve)
++    assert(not active, "borrowed Router VM reentered")
++    if inbound == "dns" then
++        assert(network == router.NetworkUDP and skipDNSResolve == false)
++        return "direct", "dns-route"
++    end
++    active = true
++    local ips, ttl, err = dns.Query("nested.example", true, false, false)
++    assert(not err and matcher:AnyMatch(ips) and active)
++    active = false
++    return "direct", "outer-route"
++end`)
++	instance, err := core.New(&core.Config{
++		App: []*serial.TypedMessage{
++			serial.ToTypedMessage(&appdns.Config{
++				Tag: "dns", Script: dnsScript, DisableCache: true,
++				NameServer: []*appdns.NameServer{{
++					Id: "upstream", TimeoutMs: 1000,
++					Address: &net.Endpoint{
++						Network: net.Network_UDP,
++						Address: &net.IPOrDomain{Address: &net.IPOrDomain_Ip{Ip: []byte{127, 0, 0, 1}}},
++						Port:    uint32(port),
++					},
++				}},
++			}),
++			serial.ToTypedMessage(&Config{Script: routerScript}),
++			serial.ToTypedMessage(&dispatcher.Config{}),
++			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
++		},
++		Outbound: []*core.OutboundHandlerConfig{
++			{Tag: "default", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})},
++			{Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{
++				Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
++			})},
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := instance.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer instance.Close()
++	r := instance.Router
++	route, err := r.PickRoute(routing_session.AsRoutingContext(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)}})))
++	if err != nil || route.GetOutboundTag() != "direct" || route.GetRuleTag() != "outer-route" {
++		t.Fatalf("nested DNS routing = %v, %v", route, err)
++	}
++	if queries.Load() == 0 {
++		t.Fatal("DNS query did not pass through the dispatcher")
++	}
++}
+diff --git a/app/router/router_test.go b/app/router/router_test.go
+index 4307dfb..ce807df 100644
+--- a/app/router/router_test.go
++++ b/app/router/router_test.go
+@@ -2,28 +2,16 @@ package router_test
+ 
+ import (
+ 	"context"
+-	stdnet "net"
+-	"os"
+-	"path/filepath"
+-	"sync/atomic"
+ 	"testing"
+-	"time"
+ 
+ 	"github.com/golang/mock/gomock"
+-	wireDNS "github.com/miekg/dns"
+-	"github.com/xtls/xray-core/app/dispatcher"
+-	appdns "github.com/xtls/xray-core/app/dns"
+ 	"github.com/xtls/xray-core/app/dns/types"
+-	"github.com/xtls/xray-core/app/proxyman"
+ 	. "github.com/xtls/xray-core/app/router"
+ 	routing_session "github.com/xtls/xray-core/app/router/session"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/geodata"
+ 	"github.com/xtls/xray-core/common/net"
+-	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/common/session"
+-	"github.com/xtls/xray-core/core"
+-	"github.com/xtls/xray-core/proxy/freedom"
+ 	"github.com/xtls/xray-core/testing/mocks"
+ )
+ 
+@@ -269,128 +257,6 @@ func TestIPIfNonMatchIP(t *testing.T) {
+ 	}
+ }
+ 
+-func writeIntegrationRouteScript(t *testing.T, script string) string {
+-	t.Helper()
+-	path := filepath.Join(t.TempDir(), "route.lua")
+-	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+-		t.Fatal(err)
+-	}
+-	return path
+-}
+-
+-func TestRouterScriptDNSDispatcherReentry(t *testing.T) {
+-	conn, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	port := conn.LocalAddr().(*stdnet.UDPAddr).Port
+-	ready, stopped := make(chan struct{}), make(chan error, 1)
+-	var queries atomic.Int32
+-	server := &wireDNS.Server{
+-		PacketConn: conn,
+-		NotifyStartedFunc: func() {
+-			close(ready)
+-		},
+-		Handler: wireDNS.HandlerFunc(func(w wireDNS.ResponseWriter, query *wireDNS.Msg) {
+-			queries.Add(1)
+-			response := new(wireDNS.Msg).SetReply(query)
+-			for _, question := range query.Question {
+-				if question.Name == "nested.example." && question.Qtype == wireDNS.TypeA {
+-					response.Answer = append(response.Answer, &wireDNS.A{
+-						Hdr: wireDNS.RR_Header{Name: question.Name, Rrtype: wireDNS.TypeA, Class: wireDNS.ClassINET, Ttl: 60},
+-						A:   stdnet.IP{127, 0, 0, 7},
+-					})
+-				}
+-			}
+-			if err := w.WriteMsg(response); err != nil {
+-				t.Error(err)
+-			}
+-		}),
+-	}
+-	go func() { stopped <- server.ActivateAndServe() }()
+-	defer func() {
+-		server.Shutdown()
+-		select {
+-		case err := <-stopped:
+-			if err != nil {
+-				t.Error(err)
+-			}
+-		case <-time.After(3 * time.Second):
+-			t.Error("DNS server did not stop")
+-		}
+-	}()
+-	select {
+-	case <-ready:
+-	case err := <-stopped:
+-		t.Fatalf("DNS server startup: %v", err)
+-	case <-time.After(3 * time.Second):
+-		t.Fatal("DNS server did not start")
+-	}
+-
+-	dnsScript := writeIntegrationRouteScript(t, `
+-local server = require("xray.dns").Servers[1]
+-function HandleDNSQuery(domain, ipv4, ipv6, fake)
+-    return server:Query(domain, ipv4, ipv6, fake)
+-end`)
+-	routerScript := writeIntegrationRouteScript(t, `
+-local router = require("xray.router")
+-local dns = require("xray.dns")
+-local matcher = require("xray.geodata").BuildIPMatcher("127.0.0.7")
+-local active = false
+-function HandleRoute(ctx, inbound, sourcePort, targetPort, localPort, domain, network,
+-    protocol, user, vlessRoute, skipDNSResolve)
+-    assert(not active, "borrowed Router VM reentered")
+-    if inbound == "dns" then
+-        assert(network == router.NetworkUDP and skipDNSResolve == false)
+-        return "direct", "dns-route"
+-    end
+-    active = true
+-    local ips, ttl, err = dns.Query("nested.example", true, false, false)
+-    assert(not err and matcher:AnyMatch(ips) and active)
+-    active = false
+-    return "direct", "outer-route"
+-end`)
+-	instance, err := core.New(&core.Config{
+-		App: []*serial.TypedMessage{
+-			serial.ToTypedMessage(&appdns.Config{
+-				Tag: "dns", Script: dnsScript, DisableCache: true,
+-				NameServer: []*appdns.NameServer{{
+-					Id: "upstream", TimeoutMs: 1000,
+-					Address: &net.Endpoint{
+-						Network: net.Network_UDP,
+-						Address: &net.IPOrDomain{Address: &net.IPOrDomain_Ip{Ip: []byte{127, 0, 0, 1}}},
+-						Port:    uint32(port),
+-					},
+-				}},
+-			}),
+-			serial.ToTypedMessage(&Config{Script: routerScript}),
+-			serial.ToTypedMessage(&dispatcher.Config{}),
+-			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+-		},
+-		Outbound: []*core.OutboundHandlerConfig{
+-			{Tag: "default", ProxySettings: serial.ToTypedMessage(&freedom.Config{Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Block, Delay: &freedom.Range{}}}})},
+-			{Tag: "direct", ProxySettings: serial.ToTypedMessage(&freedom.Config{
+-				Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+-			})},
+-		},
+-	})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if err := instance.Start(); err != nil {
+-		t.Fatal(err)
+-	}
+-	defer instance.Close()
+-	r := instance.Router
+-	route, err := r.PickRoute(routing_session.AsRoutingContext(session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.TCPDestination(net.DomainAddress("example.com"), 80)}})))
+-	if err != nil || route.GetOutboundTag() != "direct" || route.GetRuleTag() != "outer-route" {
+-		t.Fatalf("nested DNS routing = %v, %v", route, err)
+-	}
+-	if queries.Load() == 0 {
+-		t.Fatal("DNS query did not pass through the dispatcher")
+-	}
+-}
+-
+ func TestDisabledRouter(t *testing.T) {
+ 	r := new(Router)
+ 	if route, err := r.PickRoute(nil); route != nil || err != common.ErrNoClue {
 diff --git a/app/router/script.go b/app/router/script.go
-index e2659cb..0c27e87 100644
+index 8bf5329..3ebf470 100644
 --- a/app/router/script.go
 +++ b/app/router/script.go
 @@ -1,3 +1,5 @@
@@ -115,7 +366,7 @@ index e2659cb..0c27e87 100644
  import (
 diff --git a/app/router/script_lite.go b/app/router/script_lite.go
 new file mode 100644
-index 0000000..0d037dc
+index 0000000..1d4c782
 --- /dev/null
 +++ b/app/router/script_lite.go
 @@ -0,0 +1,22 @@
@@ -125,7 +376,7 @@ index 0000000..0d037dc
 +
 +import (
 +	"github.com/xtls/xray-core/common/errors"
-+	"github.com/xtls/xray-core/features/routing"
++	"github.com/xtls/xray-core/app/routing"
 +)
 +
 +// No DNS application or Lua routing entry points are linked in the lite distribution.
@@ -142,7 +393,7 @@ index 0000000..0d037dc
 +	return nil, errors.New("routing scripts excluded from xray_lite")
 +}
 diff --git a/app/router/script_test.go b/app/router/script_test.go
-index 599ebbf..71484d5 100644
+index a2dbd38..5550aad 100644
 --- a/app/router/script_test.go
 +++ b/app/router/script_test.go
 @@ -1,3 +1,5 @@
@@ -191,6 +442,683 @@ index 759bae5..4742bb8 100644
  package log
  
  import (
+diff --git a/core/apps_full.go b/core/apps_full.go
+new file mode 100644
+index 0000000..8c48bcd
+--- /dev/null
++++ b/core/apps_full.go
+@@ -0,0 +1,147 @@
++//go:build !xray_lite
++
++package core
++
++import (
++	"github.com/xtls/xray-core/app/commander"
++	"github.com/xtls/xray-core/app/dns"
++	"github.com/xtls/xray-core/app/dns/fakedns"
++	"github.com/xtls/xray-core/app/dns/localdns"
++	"github.com/xtls/xray-core/app/geodata"
++	"github.com/xtls/xray-core/app/metrics"
++	"github.com/xtls/xray-core/app/observatory"
++	"github.com/xtls/xray-core/app/observatory/burst"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/errors"
++	"google.golang.org/protobuf/proto"
++)
++
++type optionalApps struct {
++	dns         *dns.Config
++	fakeDNS     *fakedns.FakeDnsPool
++	fakePools   *fakedns.FakeDnsPoolMulti
++	observer    *observatory.Config
++	burst       *burst.Config
++	preferBurst bool
++	geodata     *geodata.Config
++	commander   *commander.Config
++	metrics     *metrics.Config
++}
++
++func (apps *optionalApps) decodeOptional(cfg proto.Message) bool {
++	switch cfg := cfg.(type) {
++	case *dns.Config:
++		apps.dns = cfg
++	case *fakedns.FakeDnsPool:
++		apps.fakeDNS = cfg
++	case *fakedns.FakeDnsPoolMulti:
++		apps.fakePools = cfg
++	case *observatory.Config:
++		apps.observer = cfg
++	case *burst.Config:
++		apps.preferBurst = apps.observer == nil
++		apps.burst = cfg
++	case *geodata.Config:
++		apps.geodata = cfg
++	case *commander.Config:
++		apps.commander = cfg
++	case *metrics.Config:
++		apps.metrics = cfg
++	default:
++		return false
++	}
++	return true
++}
++
++func (apps *optionalApps) validateOptional() error {
++	if apps.fakeDNS != nil && apps.fakePools != nil {
++		return errors.New("duplicate FakeDNS configuration")
++	}
++	return nil
++}
++
++func (apps *optionalApps) initFakeDNS(s *Instance) error {
++	switch {
++	case apps.fakeDNS != nil:
++		holder, err := fakedns.NewFakeDNSHolderConfigOnly(apps.fakeDNS)
++		if err != nil {
++			return err
++		}
++		s.FakeDNS = holder
++		s.AddComponents(holder)
++	case apps.fakePools != nil:
++		holder, err := fakedns.NewFakeDNSHolderMulti(apps.fakePools)
++		if err != nil {
++			return err
++		}
++		s.FakeDNS = holder
++		s.AddComponents(holder)
++	}
++	return nil
++}
++
++func (apps *appConfig) initRoutingDependencies(s *Instance) ([]common.Runnable, error) {
++	ctx := s.Ctx
++	if s.Dispatcher == nil && (apps.router != nil || apps.observer != nil || apps.burst != nil) {
++		return nil, errors.New("routing and observatory configuration require a dispatcher")
++	}
++
++	if apps.dns != nil {
++		client, err := dns.New(ctx, apps.dns, s.Dispatcher, s.FakeDNS)
++		if err != nil {
++			return nil, err
++		}
++		s.DNS = client
++		s.AddComponents(client)
++	} else {
++		s.DNS = localdns.New()
++	}
++
++	var observers []common.Runnable
++	if apps.observer != nil {
++		component := observatory.New(ctx, apps.observer, s.Outbound, s.Dispatcher)
++		s.Observatory = component
++		observers = append(observers, component)
++	}
++	if apps.burst != nil {
++		component := burst.New(ctx, apps.burst, s.Outbound, s.Dispatcher)
++		observers = append(observers, component)
++		// When both are configured, the first supplies observations to consumers.
++		if apps.preferBurst {
++			s.Observatory = component
++		}
++	}
++	return observers, nil
++}
++
++func (apps *optionalApps) initServices(s *Instance, observers []common.Runnable) error {
++	ctx := s.Ctx
++	if apps.commander != nil {
++		services := make([]commander.Service, 0, len(apps.commander.Service))
++		for _, message := range apps.commander.Service {
++			build, config, err := decodeConfig(message, CommandServices, "command service")
++			if err != nil {
++				return err
++			}
++			service, err := build(ctx, config)
++			if err != nil {
++				return err
++			}
++			services = append(services, service)
++		}
++		s.AddComponents(commander.New(ctx, apps.commander, services))
++	}
++	if apps.metrics != nil {
++		handler := metrics.NewMetricsHandler(ctx, apps.metrics, s.Outbound, s.Stats, s.Observatory)
++		s.AddComponents(handler)
++	}
++	s.AddComponents(observers...)
++	if apps.geodata != nil {
++		g, err := geodata.New(ctx, apps.geodata, s.Dispatcher)
++		if err != nil {
++			return err
++		}
++		s.AddComponents(g)
++	}
++	return nil
++}
+diff --git a/core/apps_lite.go b/core/apps_lite.go
+new file mode 100644
+index 0000000..b655d00
+--- /dev/null
++++ b/core/apps_lite.go
+@@ -0,0 +1,25 @@
++//go:build xray_lite
++
++package core
++
++import (
++	"github.com/xtls/xray-core/app/dns/localdns"
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/errors"
++	"google.golang.org/protobuf/proto"
++)
++
++type optionalApps struct{}
++
++func (*optionalApps) decodeOptional(proto.Message) bool               { return false }
++func (*optionalApps) validateOptional() error                         { return nil }
++func (*optionalApps) initFakeDNS(*Instance) error                     { return nil }
++func (*optionalApps) initServices(*Instance, []common.Runnable) error { return nil }
++
++func (apps *appConfig) initRoutingDependencies(s *Instance) ([]common.Runnable, error) {
++	if s.Dispatcher == nil && apps.router != nil {
++		return nil, errors.New("routing configuration requires a dispatcher")
++	}
++	s.DNS = localdns.New()
++	return nil, nil
++}
+diff --git a/core/creators.go b/core/creators.go
+index 8f66fe9..3ada3dc 100644
+--- a/core/creators.go
++++ b/core/creators.go
+@@ -1,3 +1,5 @@
++//go:build !xray_lite
++
+ package core
+ 
+ import (
+@@ -11,7 +13,6 @@ import (
+ 	statscommand "github.com/xtls/xray-core/app/stats/command"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/serial"
+-	"github.com/xtls/xray-core/proxy"
+ 	"github.com/xtls/xray-core/proxy/dns"
+ 	"github.com/xtls/xray-core/proxy/dokodemo"
+ 	"github.com/xtls/xray-core/proxy/freedom"
+@@ -32,17 +33,7 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
+-// Creator pairs a configuration type with its constructor.
+-type Creator[F any] struct {
+-	NewConfig func() proto.Message
+-	Build     F
+-}
+-
+-type (
+-	ProxyInboundCreator   = Creator[func(context.Context, proto.Message) (proxy.Inbound, error)]
+-	ProxyOutboundCreator  = Creator[func(context.Context, proto.Message) (proxy.Outbound, error)]
+-	CommandServiceCreator = Creator[func(context.Context, proto.Message) (commander.Service, error)]
+-)
++type CommandServiceCreator = Creator[func(context.Context, proto.Message) (commander.Service, error)]
+ 
+ // ProxyInbounds maps protobuf message names to inbound creators. Update it before creating instances or handlers.
+ var ProxyInbounds = map[string]ProxyInboundCreator{
+@@ -99,30 +90,6 @@ var CommandServices = map[string]CommandServiceCreator{
+ 	serial.GetMessageType((*statscommand.Config)(nil)):        commandCreator(statscommand.NewService),
+ }
+ 
+-func inboundCreator[T proxy.Inbound, C any, P interface {
+-	*C
+-	proto.Message
+-}](build func(context.Context, P) (T, error)) ProxyInboundCreator {
+-	return ProxyInboundCreator{
+-		NewConfig: func() proto.Message { return P(new(C)) },
+-		Build: func(ctx context.Context, config proto.Message) (proxy.Inbound, error) {
+-			return build(ctx, config.(P))
+-		},
+-	}
+-}
+-
+-func outboundCreator[T proxy.Outbound, C any, P interface {
+-	*C
+-	proto.Message
+-}](build func(context.Context, P) (T, error)) ProxyOutboundCreator {
+-	return ProxyOutboundCreator{
+-		NewConfig: func() proto.Message { return P(new(C)) },
+-		Build: func(ctx context.Context, config proto.Message) (proxy.Outbound, error) {
+-			return build(ctx, config.(P))
+-		},
+-	}
+-}
+-
+ func commandCreator[T commander.Service, C any, P interface {
+ 	*C
+ 	proto.Message
+@@ -134,39 +101,3 @@ func commandCreator[T commander.Service, C any, P interface {
+ 		},
+ 	}
+ }
+-
+-func decodeConfig[F any](message *serial.TypedMessage, creators map[string]Creator[F], kind string) (F, proto.Message, error) {
+-	var zero F
+-	if message == nil {
+-		return zero, nil, errors.New("missing ", kind, " configuration")
+-	}
+-	creator, ok := creators[message.Type]
+-	if !ok {
+-		return zero, nil, errors.New("unsupported ", kind, " configuration: ", message.Type)
+-	}
+-	config := creator.NewConfig()
+-	if err := proto.Unmarshal(message.Value, config); err != nil {
+-		return zero, nil, errors.New("failed to decode ", kind, " configuration: ", message.Type).Base(err)
+-	}
+-	return creator.Build, config, nil
+-}
+-
+-// NewInboundProxy builds the proxy and returns its decoded configuration.
+-func NewInboundProxy(ctx context.Context, message *serial.TypedMessage) (proxy.Inbound, proto.Message, error) {
+-	build, config, err := decodeConfig(message, ProxyInbounds, "inbound proxy")
+-	if err != nil {
+-		return nil, nil, err
+-	}
+-	p, err := build(ctx, config)
+-	return p, config, err
+-}
+-
+-// NewOutboundProxy builds the proxy and returns its decoded configuration.
+-func NewOutboundProxy(ctx context.Context, message *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
+-	build, config, err := decodeConfig(message, ProxyOutbounds, "outbound proxy")
+-	if err != nil {
+-		return nil, nil, err
+-	}
+-	p, err := build(ctx, config)
+-	return p, config, err
+-}
+diff --git a/core/creators_lite.go b/core/creators_lite.go
+new file mode 100644
+index 0000000..a0fd266
+--- /dev/null
++++ b/core/creators_lite.go
+@@ -0,0 +1,32 @@
++//go:build xray_lite
++
++package core
++
++import (
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/proxy/dokodemo"
++	"github.com/xtls/xray-core/proxy/freedom"
++	"github.com/xtls/xray-core/proxy/socks"
++	vlessoutbound "github.com/xtls/xray-core/proxy/vless/outbound"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/raw"
++)
++
++var ProxyInbounds = map[string]ProxyInboundCreator{
++	serial.GetMessageType((*dokodemo.Config)(nil)):    inboundCreator(dokodemo.New),
++	serial.GetMessageType((*socks.ServerConfig)(nil)): inboundCreator(socks.NewServer),
++}
++
++// The blackhole config builder now emits a blocking freedom rule.
++var ProxyOutbounds = map[string]ProxyOutboundCreator{
++	serial.GetMessageType((*freedom.Config)(nil)):       outboundCreator(freedom.New),
++	serial.GetMessageType((*vlessoutbound.Config)(nil)): outboundCreator(vlessoutbound.New),
++}
++
++var Transports = map[string]internet.Transport{
++	"raw": {NewConfig: func() interface{} { return new(raw.Config) }, NewDialer: internet.DialerFromFunc(raw.Dial), Listen: raw.ListenTCP},
++}
++
++func init() {
++	internet.Transports = Transports
++}
+diff --git a/core/default_dns_test.go b/core/default_dns_test.go
+new file mode 100644
+index 0000000..9f03441
+--- /dev/null
++++ b/core/default_dns_test.go
+@@ -0,0 +1,19 @@
++package core_test
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/app/dns/localdns"
++	. "github.com/xtls/xray-core/core"
++)
++
++func TestXrayDefaultDNS(t *testing.T) {
++	instance, err := New(&Config{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = instance.Close() })
++	if _, ok := instance.DNS.(*localdns.Client); !ok {
++		t.Fatalf("default DNS client = %T", instance.DNS)
++	}
++}
+diff --git a/core/proxy.go b/core/proxy.go
+new file mode 100644
+index 0000000..fb5e40c
+--- /dev/null
++++ b/core/proxy.go
+@@ -0,0 +1,81 @@
++package core
++
++import (
++	"context"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/serial"
++	"github.com/xtls/xray-core/proxy"
++	"google.golang.org/protobuf/proto"
++)
++
++// Creator pairs a configuration type with its constructor.
++type Creator[F any] struct {
++	NewConfig func() proto.Message
++	Build     F
++}
++
++type (
++	ProxyInboundCreator  = Creator[func(context.Context, proto.Message) (proxy.Inbound, error)]
++	ProxyOutboundCreator = Creator[func(context.Context, proto.Message) (proxy.Outbound, error)]
++)
++
++func inboundCreator[T proxy.Inbound, C any, P interface {
++	*C
++	proto.Message
++}](build func(context.Context, P) (T, error)) ProxyInboundCreator {
++	return ProxyInboundCreator{
++		NewConfig: func() proto.Message { return P(new(C)) },
++		Build: func(ctx context.Context, config proto.Message) (proxy.Inbound, error) {
++			return build(ctx, config.(P))
++		},
++	}
++}
++
++func outboundCreator[T proxy.Outbound, C any, P interface {
++	*C
++	proto.Message
++}](build func(context.Context, P) (T, error)) ProxyOutboundCreator {
++	return ProxyOutboundCreator{
++		NewConfig: func() proto.Message { return P(new(C)) },
++		Build: func(ctx context.Context, config proto.Message) (proxy.Outbound, error) {
++			return build(ctx, config.(P))
++		},
++	}
++}
++
++func decodeConfig[F any](message *serial.TypedMessage, creators map[string]Creator[F], kind string) (F, proto.Message, error) {
++	var zero F
++	if message == nil {
++		return zero, nil, errors.New("missing ", kind, " configuration")
++	}
++	creator, ok := creators[message.Type]
++	if !ok {
++		return zero, nil, errors.New("unsupported ", kind, " configuration: ", message.Type)
++	}
++	config := creator.NewConfig()
++	if err := proto.Unmarshal(message.Value, config); err != nil {
++		return zero, nil, errors.New("failed to decode ", kind, " configuration: ", message.Type).Base(err)
++	}
++	return creator.Build, config, nil
++}
++
++// NewInboundProxy builds the proxy and returns its decoded configuration.
++func NewInboundProxy(ctx context.Context, message *serial.TypedMessage) (proxy.Inbound, proto.Message, error) {
++	build, config, err := decodeConfig(message, ProxyInbounds, "inbound proxy")
++	if err != nil {
++		return nil, nil, err
++	}
++	p, err := build(ctx, config)
++	return p, config, err
++}
++
++// NewOutboundProxy builds the proxy and returns its decoded configuration.
++func NewOutboundProxy(ctx context.Context, message *serial.TypedMessage) (proxy.Outbound, proto.Message, error) {
++	build, config, err := decodeConfig(message, ProxyOutbounds, "outbound proxy")
++	if err != nil {
++		return nil, nil, err
++	}
++	p, err := build(ctx, config)
++	return p, config, err
++}
+diff --git a/core/transports.go b/core/transports.go
+index 79c6d42..71911b0 100644
+--- a/core/transports.go
++++ b/core/transports.go
+@@ -1,3 +1,5 @@
++//go:build !xray_lite
++
+ package core
+ 
+ import (
+diff --git a/core/xray.go b/core/xray.go
+index 7645645..cfa43de 100644
+--- a/core/xray.go
++++ b/core/xray.go
+@@ -3,16 +3,8 @@ package core
+ import (
+ 	"context"
+ 
+-	"github.com/xtls/xray-core/app/commander"
+ 	"github.com/xtls/xray-core/app/dispatcher"
+-	"github.com/xtls/xray-core/app/dns"
+-	"github.com/xtls/xray-core/app/dns/fakedns"
+-	"github.com/xtls/xray-core/app/dns/localdns"
+-	"github.com/xtls/xray-core/app/geodata"
+ 	"github.com/xtls/xray-core/app/log"
+-	"github.com/xtls/xray-core/app/metrics"
+-	"github.com/xtls/xray-core/app/observatory"
+-	"github.com/xtls/xray-core/app/observatory/burst"
+ 	"github.com/xtls/xray-core/app/policy"
+ 	"github.com/xtls/xray-core/app/proxyman"
+ 	"github.com/xtls/xray-core/app/proxyman/inbound"
+@@ -65,23 +57,15 @@ func AddOutboundHandler(server *Instance, config *OutboundHandlerConfig) error {
+ }
+ 
+ type appConfig struct {
+-	log         *log.Config
+-	version     *version.Config
+-	policy      *policy.Config
+-	stats       *stats.Config
+-	inbound     *proxyman.InboundConfig
+-	outbound    *proxyman.OutboundConfig
+-	dispatcher  *dispatcher.Config
+-	dns         *dns.Config
+-	fakeDNS     *fakedns.FakeDnsPool
+-	fakePools   *fakedns.FakeDnsPoolMulti
+-	router      *router.Config
+-	observer    *observatory.Config
+-	burst       *burst.Config
+-	preferBurst bool
+-	geodata     *geodata.Config
+-	commander   *commander.Config
+-	metrics     *metrics.Config
++	log        *log.Config
++	version    *version.Config
++	policy     *policy.Config
++	stats      *stats.Config
++	inbound    *proxyman.InboundConfig
++	outbound   *proxyman.OutboundConfig
++	dispatcher *dispatcher.Config
++	router     *router.Config
++	optionalApps
+ }
+ 
+ func decodeApps(config *Config) (appConfig, error) {
+@@ -111,33 +95,15 @@ func decodeApps(config *Config) (appConfig, error) {
+ 			apps.outbound = cfg
+ 		case *dispatcher.Config:
+ 			apps.dispatcher = cfg
+-		case *dns.Config:
+-			apps.dns = cfg
+-		case *fakedns.FakeDnsPool:
+-			apps.fakeDNS = cfg
+-		case *fakedns.FakeDnsPoolMulti:
+-			apps.fakePools = cfg
+ 		case *router.Config:
+ 			apps.router = cfg
+-		case *observatory.Config:
+-			apps.observer = cfg
+-		case *burst.Config:
+-			apps.preferBurst = apps.observer == nil
+-			apps.burst = cfg
+-		case *geodata.Config:
+-			apps.geodata = cfg
+-		case *commander.Config:
+-			apps.commander = cfg
+-		case *metrics.Config:
+-			apps.metrics = cfg
+ 		default:
+-			return apps, errors.New("unsupported app configuration: ", message.Type)
++			if !apps.decodeOptional(cfg) {
++				return apps, errors.New("unsupported app configuration: ", message.Type)
++			}
+ 		}
+ 	}
+-	if apps.fakeDNS != nil && apps.fakePools != nil {
+-		return apps, errors.New("duplicate FakeDNS configuration")
+-	}
+-	return apps, nil
++	return apps, apps.validateOptional()
+ }
+ 
+ // New creates an Xray instance from config. Call Start to begin serving traffic.
+@@ -198,21 +164,8 @@ func initInstanceWithConfig(s *Instance, apps appConfig, config *Config) error {
+ 	}
+ 	s.AddComponents(s.Policy, s.Stats)
+ 
+-	switch {
+-	case apps.fakeDNS != nil:
+-		holder, err := fakedns.NewFakeDNSHolderConfigOnly(apps.fakeDNS)
+-		if err != nil {
+-			return err
+-		}
+-		s.FakeDNS = holder
+-		s.AddComponents(holder)
+-	case apps.fakePools != nil:
+-		holder, err := fakedns.NewFakeDNSHolderMulti(apps.fakePools)
+-		if err != nil {
+-			return err
+-		}
+-		s.FakeDNS = holder
+-		s.AddComponents(holder)
++	if err := apps.initFakeDNS(s); err != nil {
++		return err
+ 	}
+ 
+ 	s.Inbound, err = inbound.New(ctx, apps.inbound)
+@@ -228,34 +181,9 @@ func initInstanceWithConfig(s *Instance, apps appConfig, config *Config) error {
+ 		dispatch = new(dispatcher.DefaultDispatcher)
+ 		s.Dispatcher = dispatch
+ 	}
+-	if dispatch == nil && (apps.router != nil || apps.observer != nil || apps.burst != nil) {
+-		return errors.New("routing and observatory configuration require a dispatcher")
+-	}
+-
+-	if apps.dns != nil {
+-		client, err := dns.New(ctx, apps.dns, s.Dispatcher, s.FakeDNS)
+-		if err != nil {
+-			return err
+-		}
+-		s.DNS = client
+-		s.AddComponents(client)
+-	} else {
+-		s.DNS = localdns.New()
+-	}
+-
+-	var observers []common.Runnable
+-	if apps.observer != nil {
+-		component := observatory.New(ctx, apps.observer, s.Outbound, s.Dispatcher)
+-		s.Observatory = component
+-		observers = append(observers, component)
+-	}
+-	if apps.burst != nil {
+-		component := burst.New(ctx, apps.burst, s.Outbound, s.Dispatcher)
+-		observers = append(observers, component)
+-		// When both are configured, the first supplies observations to consumers.
+-		if apps.preferBurst {
+-			s.Observatory = component
+-		}
++	observers, err := apps.initRoutingDependencies(s)
++	if err != nil {
++		return err
+ 	}
+ 
+ 	s.Router = new(router.Router)
+@@ -271,32 +199,8 @@ func initInstanceWithConfig(s *Instance, apps appConfig, config *Config) error {
+ 	}
+ 
+ 	s.AddComponents(s.Outbound)
+-	if apps.commander != nil {
+-		services := make([]commander.Service, 0, len(apps.commander.Service))
+-		for _, message := range apps.commander.Service {
+-			build, config, err := decodeConfig(message, CommandServices, "command service")
+-			if err != nil {
+-				return err
+-			}
+-			service, err := build(ctx, config)
+-			if err != nil {
+-				return err
+-			}
+-			services = append(services, service)
+-		}
+-		s.AddComponents(commander.New(ctx, apps.commander, services))
+-	}
+-	if apps.metrics != nil {
+-		handler := metrics.NewMetricsHandler(ctx, apps.metrics, s.Outbound, s.Stats, s.Observatory)
+-		s.AddComponents(handler)
+-	}
+-	s.AddComponents(observers...)
+-	if apps.geodata != nil {
+-		g, err := geodata.New(ctx, apps.geodata, s.Dispatcher)
+-		if err != nil {
+-			return err
+-		}
+-		s.AddComponents(g)
++	if err := apps.initServices(s, observers); err != nil {
++		return err
+ 	}
+ 	s.AddComponents(s.Inbound)
+ 
+diff --git a/core/xray_test.go b/core/xray_test.go
+index 007734f..0c1fc8c 100644
+--- a/core/xray_test.go
++++ b/core/xray_test.go
+@@ -1,3 +1,5 @@
++//go:build !xray_lite
++
+ package core_test
+ 
+ import (
+@@ -5,7 +7,6 @@ import (
+ 
+ 	"github.com/xtls/xray-core/app/dispatcher"
+ 	appdns "github.com/xtls/xray-core/app/dns"
+-	"github.com/xtls/xray-core/app/dns/localdns"
+ 	"github.com/xtls/xray-core/app/proxyman"
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/net"
+@@ -20,17 +21,6 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
+-func TestXrayDefaultDNS(t *testing.T) {
+-	instance, err := New(&Config{})
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	t.Cleanup(func() { _ = instance.Close() })
+-	if _, ok := instance.DNS.(*localdns.Client); !ok {
+-		t.Fatalf("default DNS client = %T", instance.DNS)
+-	}
+-}
+-
+ func TestXrayEmptyDNSWithoutDispatcher(t *testing.T) {
+ 	instance, err := New(&Config{
+ 		App: []*serial.TypedMessage{
 diff --git a/infra/conf/api.go b/infra/conf/api.go
 index dca3491..cf9572d 100644
 --- a/infra/conf/api.go
@@ -242,7 +1170,7 @@ index 0cca525..c051801 100644
  
  import (
 diff --git a/infra/conf/fakedns.go b/infra/conf/fakedns.go
-index e22c483..fe58bc2 100644
+index 65b0523..1f09a50 100644
 --- a/infra/conf/fakedns.go
 +++ b/infra/conf/fakedns.go
 @@ -1,3 +1,5 @@
@@ -253,10 +1181,10 @@ index e22c483..fe58bc2 100644
  import (
 diff --git a/infra/conf/features_full.go b/infra/conf/features_full.go
 new file mode 100644
-index 0000000..ab4f880
+index 0000000..39d968d
 --- /dev/null
 +++ b/infra/conf/features_full.go
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,130 @@
 +//go:build !xray_lite
 +
 +package conf
@@ -309,22 +1237,9 @@ index 0000000..ab4f880
 +	}, "protocol", "settings")
 +)
 +
-+func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) error {
-+	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.GetSecurityType() != "" {
-+		return nil
-+	}
-+
-+	if vlessCfg, ok := rawConfig.(*VLessOutboundConfig); ok {
-+		if vlessCfg.Encryption != "" && vlessCfg.Encryption != "none" {
-+			return nil
-+		}
-+		if requiresTransportSecurity(vlessCfg.Address) {
-+			return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")
-+		}
-+	}
-+
++func validateOtherOutboundSecurity(rawConfig interface{}) error {
 +	if tjCfg, ok := rawConfig.(*TrojanClientConfig); ok {
-+		if requiresTransportSecurity(tjCfg.Servers[0].Address) {
++		if requiresTransportSecurity(&tjCfg.Address) {
 +			return errors.New("trojan without TLS is prohibited unless the server address is a private IP or domain")
 +		}
 +	}
@@ -332,8 +1247,8 @@ index 0000000..ab4f880
 +	return nil
 +}
 +
-+// validateXDrive allows only VLESS with encryption on xdrive, and on the client Mux.Cool for every connection
-+func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.MultiplexingConfig, pl *net.PortList) error {
++// validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
++func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList) error {
 +	if ss == nil || ss.ProtocolName != "xdrive" {
 +		return nil
 +	}
@@ -350,9 +1265,14 @@ index 0000000..ab4f880
 +		if account.Encryption == "none" {
 +			return errors.New(`the xdrive transport needs VLESS "encryption", run "xray vlessenc" to get one`)
 +		}
-+		// reverse opens its own mux
-+		if account.Reverse == nil && (ms == nil || !ms.Enabled || ms.Concurrency < 0 || ms.XudpConcurrency < 0 || ms.XudpProxyUDP443 == "skip") {
-+			return errors.New(`the xdrive transport needs "mux" enabled, with no negative "concurrency" or "xudpConcurrency" and no "xudpProxyUDP443":"skip"`)
++		// Reverse opens its own multiplexed connection.
++		if account.Reverse == nil {
++			if c.Multiplex == nil {
++				c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
++			}
++			if c.Multiplex.XudpProxyUDP443 == "skip" {
++				return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
++			}
 +		}
 +		if account.Testpre != 0 {
 +			return errors.New(`the xdrive transport doesn't support VLESS "testpre"`)
@@ -384,28 +1304,23 @@ index 0000000..ab4f880
 +	if _, ok := ts.(*masque.ServerConfig); !ok && receiverSettings.StreamSettings != nil && receiverSettings.StreamSettings.ProtocolName == "masque" {
 +		return errors.New("the masque transport can only be used by the masque inbound")
 +	}
-+	if err := validateXDrive(ts, receiverSettings.StreamSettings, nil, receiverSettings.PortList); err != nil {
-+		return err
-+	}
-+
-+	return nil
++	return validateXDrive(ts, receiverSettings.StreamSettings, receiverSettings.PortList)
 +}
 +
 +func validateOutboundTransport(ts proto.Message, senderSettings *proxyman.SenderConfig) error {
 +	if _, ok := ts.(*masque.ClientConfig); !ok && senderSettings.StreamSettings != nil && senderSettings.StreamSettings.ProtocolName == "masque" {
 +		return errors.New("the masque transport can only be used by the masque outbound")
 +	}
-+
-+	return validateXDrive(ts, senderSettings.StreamSettings, senderSettings.MultiplexSettings, nil)
++	return nil
 +}
 +
 +func validateTLSFeatures(*TLSConfig) error { return nil }
 diff --git a/infra/conf/features_lite.go b/infra/conf/features_lite.go
 new file mode 100644
-index 0000000..f14fa28
+index 0000000..11b14fa
 --- /dev/null
 +++ b/infra/conf/features_lite.go
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,57 @@
 +//go:build xray_lite
 +
 +package conf
@@ -413,6 +1328,8 @@ index 0000000..f14fa28
 +import (
 +	"github.com/xtls/xray-core/app/proxyman"
 +	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
 +	"google.golang.org/protobuf/proto"
 +)
 +
@@ -434,7 +1351,6 @@ index 0000000..f14fa28
 +type MetricsConfig = unavailableConfig
 +type ObservatoryConfig = unavailableConfig
 +type BurstObservatoryConfig = unavailableConfig
-+type ReverseConfig = unavailableConfig
 +
 +var (
 +	inboundConfigLoader = NewJSONConfigLoader(ConfigCreatorCache{
@@ -451,29 +1367,46 @@ index 0000000..f14fa28
 +	}, "protocol", "settings")
 +)
 +
-+func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) error {
-+	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.GetSecurityType() != "" {
-+		return nil
-+	}
-+	if c, ok := rawConfig.(*VLessOutboundConfig); ok {
-+		if c.Encryption != "" && c.Encryption != "none" {
-+			return nil
-+		}
-+		if requiresTransportSecurity(c.Address) {
-+			return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")
-+		}
-+	}
-+	return nil
-+}
-+
-+func validateInboundTransport(proto.Message, *proxyman.ReceiverConfig) error { return nil }
-+func validateOutboundTransport(proto.Message, *proxyman.SenderConfig) error  { return nil }
++func validateOtherOutboundSecurity(interface{}) error                           { return nil }
++func validateXDrive(proto.Message, *internet.StreamConfig, *net.PortList) error { return nil }
++func validateInboundTransport(proto.Message, *proxyman.ReceiverConfig) error    { return nil }
++func validateOutboundTransport(proto.Message, *proxyman.SenderConfig) error     { return nil }
 +
 +func validateTLSFeatures(c *TLSConfig) error {
 +	if c.ECHServerKeys != "" || c.ECHConfigList != "" || c.ECHSocketSettings != nil {
 +		return errors.New("ECH excluded from xray_lite")
 +	}
 +	return nil
++}
+diff --git a/infra/conf/freedom.go b/infra/conf/freedom.go
+index 5384c7d..7437ec5 100644
+--- a/infra/conf/freedom.go
++++ b/infra/conf/freedom.go
+@@ -12,8 +12,10 @@ import (
+ 	"github.com/xtls/xray-core/common/log"
+ 	xnet "github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/proxy/freedom"
+ 	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/finalmask/proxyprotocol"
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
+@@ -358,3 +360,14 @@ func (c *FreedomFirewallConfig) Build() (*freedom.FirewallConfig, error) {
+ 
+ 	return rule, nil
+ }
++
++func addProxyProtocolMask(config *internet.StreamConfig, version uint32) {
++	mask := serial.ToTypedMessage(&proxyprotocol.Config{Version: version})
++	for _, existing := range config.Tcpmasks {
++		if existing.Type == mask.Type {
++			return
++		}
++	}
++	// Put the header directly on the socket, before the other masks.
++	config.Tcpmasks = append(config.Tcpmasks, mask)
 +}
 diff --git a/infra/conf/geodata.go b/infra/conf/geodata.go
 index 7cd2a5e..14ad0f2 100644
@@ -496,7 +1429,7 @@ index 4ce47c8..85613f4 100644
  
  import (
 diff --git a/infra/conf/http.go b/infra/conf/http.go
-index 3e1482c..5bf0fdf 100644
+index 32bf9a2..f5fc8c4 100644
 --- a/infra/conf/http.go
 +++ b/infra/conf/http.go
 @@ -1,3 +1,5 @@
@@ -516,7 +1449,7 @@ index 66cca39..06d1f23 100644
  
  import (
 diff --git a/infra/conf/hysteria.go b/infra/conf/hysteria.go
-index 0c9fc3c..35afec4 100644
+index e128767..9a267e9 100644
 --- a/infra/conf/hysteria.go
 +++ b/infra/conf/hysteria.go
 @@ -1,3 +1,5 @@
@@ -537,10 +1470,10 @@ index 519d9fb..b4e83fb 100644
  func init() {
 diff --git a/infra/conf/lite_test.go b/infra/conf/lite_test.go
 new file mode 100644
-index 0000000..807bf3f
+index 0000000..fc18425
 --- /dev/null
 +++ b/infra/conf/lite_test.go
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,131 @@
 +//go:build xray_lite
 +
 +package conf_test
@@ -554,7 +1487,7 @@ index 0000000..807bf3f
 +	"github.com/xtls/xray-core/app/proxyman"
 +	"github.com/xtls/xray-core/core"
 +	"github.com/xtls/xray-core/infra/conf"
-+	_ "github.com/xtls/xray-core/main/distro/all"
++	"github.com/xtls/xray-core/proxy/vless/outbound"
 +	"github.com/xtls/xray-core/transport/internet"
 +)
 +
@@ -590,7 +1523,7 @@ index 0000000..807bf3f
 +		t.Fatal(err)
 +	}
 +	s := sender.(*proxyman.SenderConfig)
-+	if s.StreamSettings.ProtocolName != "tcp" || s.StreamSettings.SocketSettings.Mark != 255 || s.StreamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_USE_IP || !strings.HasSuffix(s.StreamSettings.SecurityType, "reality.Config") {
++	if s.StreamSettings.ProtocolName != "raw" || s.StreamSettings.SocketSettings.Mark != 255 || s.StreamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_USE_IP || !strings.HasSuffix(s.StreamSettings.SecurityType, "reality.Config") {
 +		t.Fatalf("VLESS socket/transport settings lost: %v", s)
 +	}
 +	instance, err := core.New(built)
@@ -602,6 +1535,39 @@ index 0000000..807bf3f
 +	}
 +	if os.Getenv("XRAY_LOCATION_ASSET") != "/tmp/etc/passwall_tmp/geodata" {
 +		t.Fatal("config env lost")
++	}
++}
++
++func TestLiteMultiplexAndTCPAlias(t *testing.T) {
++	var c conf.OutboundDetourConfig
++	input := `{
++        "protocol":"vless",
++        "settings":{"address":"127.0.0.1","port":443,"id":"11111111-1111-4111-8111-111111111111",
++            "encryption":"none","multiplex":{"maxInnerConns":0,"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}},
++        "streamSettings":{"network":"tcp","tcpSettings":{"header":{"type":"none"}}}
++    }`
++	if err := json.Unmarshal([]byte(input), &c); err != nil {
++		t.Fatal(err)
++	}
++	built, err := c.Build()
++	if err != nil {
++		t.Fatal(err)
++	}
++	settings, err := built.ProxySettings.GetInstance()
++	if err != nil {
++		t.Fatal(err)
++	}
++	mux := settings.(*outbound.Config).Multiplex
++	if mux == nil || mux.MaxInnerConns != 0 || mux.XudpMaxInnerConns != 8 || mux.XudpProxyUDP443 != "allow" {
++		t.Fatalf("unexpected multiplex settings: %v", mux)
++	}
++	sender, err := built.SenderSettings.GetInstance()
++	if err != nil {
++		t.Fatal(err)
++	}
++	stream := sender.(*proxyman.SenderConfig).StreamSettings
++	if stream.ProtocolName != "raw" || len(stream.TransportSettings) != 1 || stream.TransportSettings[0].ProtocolName != "raw" {
++		t.Fatalf("TCP alias did not select RAW: %v", stream)
 +	}
 +}
 +
@@ -650,7 +1616,7 @@ index ef30ddc..3ede3d2 100644
  
  import (
 diff --git a/infra/conf/masque.go b/infra/conf/masque.go
-index b128ee5..5cc0c04 100644
+index 4d0478d..7cc0b5c 100644
 --- a/infra/conf/masque.go
 +++ b/infra/conf/masque.go
 @@ -1,3 +1,5 @@
@@ -689,31 +1655,11 @@ index d33a7b3..6b71b6c 100644
  package conf
  
  import (
-diff --git a/infra/conf/reverse.go b/infra/conf/reverse.go
-index f44c999..47e3478 100644
---- a/infra/conf/reverse.go
-+++ b/infra/conf/reverse.go
-@@ -1,3 +1,5 @@
-+//go:build !xray_lite
-+
- package conf
- 
- import (
-diff --git a/infra/conf/reverse_test.go b/infra/conf/reverse_test.go
-index 15da2b1..4ba35e2 100644
---- a/infra/conf/reverse_test.go
-+++ b/infra/conf/reverse_test.go
-@@ -1,3 +1,5 @@
-+//go:build !xray_lite
-+
- package conf_test
- 
- import (
 diff --git a/infra/conf/serial/builder.go b/infra/conf/serial/builder.go
-index 3154fce..466a63f 100644
+index ca77e8d..d54c95b 100644
 --- a/infra/conf/serial/builder.go
 +++ b/infra/conf/serial/builder.go
-@@ -42,6 +42,9 @@ func mergeConfigs(files []*core.ConfigSource) (*conf.Config, error) {
+@@ -42,6 +42,9 @@ func mergeConfigs(files []*configpb.ConfigSource) (*conf.Config, error) {
  			return nil, errors.New("failed to read config: ", file).Base(err)
  		}
  		decoder := ReaderDecoderByFormat[file.Format]
@@ -723,21 +1669,19 @@ index 3154fce..466a63f 100644
  		if file.Format == "json" && UseStrictJSON {
  			decoder = DecodeJSONConfigStrict
  		}
-@@ -72,8 +75,6 @@ var ReaderDecoderByFormat = make(map[string]readerDecoder)
+@@ -70,6 +73,4 @@ type readerDecoder func(io.Reader) (*conf.Config, error)
  
- func init() {
- 	ReaderDecoderByFormat["json"] = DecodeJSONConfig
--	ReaderDecoderByFormat["yaml"] = DecodeYAMLConfig
--	ReaderDecoderByFormat["toml"] = DecodeTOMLConfig
- 
- 	core.ConfigBuilderForFiles = BuildConfig
- 	core.ConfigMergedFormFiles = MergeConfigFromFiles
+ var ReaderDecoderByFormat = map[string]readerDecoder{
+ 	"json": DecodeJSONConfig,
+-	"yaml": DecodeYAMLConfig,
+-	"toml": DecodeTOMLConfig,
+ }
 diff --git a/infra/conf/serial/formats_full.go b/infra/conf/serial/formats_full.go
 new file mode 100644
-index 0000000..9f74fba
+index 0000000..b65a600
 --- /dev/null
 +++ b/infra/conf/serial/formats_full.go
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,85 @@
 +//go:build !xray_lite
 +
 +package serial
@@ -745,12 +1689,13 @@ index 0000000..9f74fba
 +import (
 +	"bytes"
 +	"encoding/json"
++	"io"
++
 +	"github.com/ghodss/yaml"
 +	"github.com/pelletier/go-toml"
 +	"github.com/xtls/xray-core/common/errors"
-+	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/core/configpb"
 +	"github.com/xtls/xray-core/infra/conf"
-+	"io"
 +)
 +
 +func init() {
@@ -779,7 +1724,7 @@ index 0000000..9f74fba
 +	return DecodeJSONConfig(bytes.NewReader(jsonFile))
 +}
 +
-+func LoadTOMLConfig(reader io.Reader) (*core.Config, error) {
++func LoadTOMLConfig(reader io.Reader) (*configpb.Config, error) {
 +	tomlConfig, err := DecodeTOMLConfig(reader)
 +	if err != nil {
 +		return nil, err
@@ -809,7 +1754,7 @@ index 0000000..9f74fba
 +	return DecodeJSONConfig(bytes.NewReader(jsonFile))
 +}
 +
-+func LoadYAMLConfig(reader io.Reader) (*core.Config, error) {
++func LoadYAMLConfig(reader io.Reader) (*configpb.Config, error) {
 +	yamlConfig, err := DecodeYAMLConfig(reader)
 +	if err != nil {
 +		return nil, err
@@ -824,7 +1769,7 @@ index 0000000..9f74fba
 +}
 diff --git a/infra/conf/serial/formats_full_test.go b/infra/conf/serial/formats_full_test.go
 new file mode 100644
-index 0000000..f46f2bc
+index 0000000..06dfa9c
 --- /dev/null
 +++ b/infra/conf/serial/formats_full_test.go
 @@ -0,0 +1,30 @@
@@ -833,12 +1778,12 @@ index 0000000..f46f2bc
 +package serial_test
 +
 +import (
-+	"github.com/xtls/xray-core/core"
-+	"github.com/xtls/xray-core/infra/conf/serial"
-+	_ "github.com/xtls/xray-core/main/confloader/external"
 +	"os"
 +	"path/filepath"
 +	"testing"
++
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/infra/conf/serial"
 +)
 +
 +func TestFullBuildKeepsFormats(t *testing.T) {
@@ -858,9 +1803,33 @@ index 0000000..f46f2bc
 +		})
 +	}
 +}
+diff --git a/infra/conf/serial/formats_lite.go b/infra/conf/serial/formats_lite.go
+new file mode 100644
+index 0000000..c9fb020
+--- /dev/null
++++ b/infra/conf/serial/formats_lite.go
+@@ -0,0 +1,18 @@
++//go:build xray_lite
++
++package serial
++
++import (
++	"io"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/core/configpb"
++)
++
++func LoadTOMLConfig(io.Reader) (*configpb.Config, error) {
++	return nil, errors.New("config format not included in this build: toml")
++}
++
++func LoadYAMLConfig(io.Reader) (*configpb.Config, error) {
++	return nil, errors.New("config format not included in this build: yaml")
++}
 diff --git a/infra/conf/serial/lite_test.go b/infra/conf/serial/lite_test.go
 new file mode 100644
-index 0000000..6f9fc87
+index 0000000..01d585d
 --- /dev/null
 +++ b/infra/conf/serial/lite_test.go
 @@ -0,0 +1,28 @@
@@ -869,13 +1838,13 @@ index 0000000..6f9fc87
 +package serial_test
 +
 +import (
-+	"github.com/xtls/xray-core/core"
-+	"github.com/xtls/xray-core/infra/conf/serial"
-+	_ "github.com/xtls/xray-core/main/confloader/external"
 +	"os"
 +	"path/filepath"
 +	"strings"
 +	"testing"
++
++	"github.com/xtls/xray-core/core"
++	"github.com/xtls/xray-core/infra/conf/serial"
 +)
 +
 +func TestLiteRejectsNonJSONFormats(t *testing.T) {
@@ -893,7 +1862,7 @@ index 0000000..6f9fc87
 +	}
 +}
 diff --git a/infra/conf/serial/loader.go b/infra/conf/serial/loader.go
-index d7d0d46..24873fa 100644
+index 1659bcb..336bc41 100644
 --- a/infra/conf/serial/loader.go
 +++ b/infra/conf/serial/loader.go
 @@ -5,8 +5,6 @@ import (
@@ -903,9 +1872,9 @@ index d7d0d46..24873fa 100644
 -	"github.com/ghodss/yaml"
 -	"github.com/pelletier/go-toml"
  	"github.com/xtls/xray-core/common/errors"
- 	"github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/core/configpb"
  	"github.com/xtls/xray-core/infra/conf"
-@@ -102,68 +100,3 @@ func LoadJSONConfig(reader io.Reader) (*core.Config, error) {
+@@ -102,68 +100,3 @@ func LoadJSONConfig(reader io.Reader) (*configpb.Config, error) {
  
  	return pbConfig, nil
  }
@@ -931,7 +1900,7 @@ index d7d0d46..24873fa 100644
 -	return DecodeJSONConfig(bytes.NewReader(jsonFile))
 -}
 -
--func LoadTOMLConfig(reader io.Reader) (*core.Config, error) {
+-func LoadTOMLConfig(reader io.Reader) (*configpb.Config, error) {
 -	tomlConfig, err := DecodeTOMLConfig(reader)
 -	if err != nil {
 -		return nil, err
@@ -961,7 +1930,7 @@ index d7d0d46..24873fa 100644
 -	return DecodeJSONConfig(bytes.NewReader(jsonFile))
 -}
 -
--func LoadYAMLConfig(reader io.Reader) (*core.Config, error) {
+-func LoadYAMLConfig(reader io.Reader) (*configpb.Config, error) {
 -	yamlConfig, err := DecodeYAMLConfig(reader)
 -	if err != nil {
 -		return nil, err
@@ -975,7 +1944,7 @@ index d7d0d46..24873fa 100644
 -	return pbConfig, nil
 -}
 diff --git a/infra/conf/shadowsocks.go b/infra/conf/shadowsocks.go
-index 13862dd..04a4860 100644
+index cd8fbe2..f0ab2a4 100644
 --- a/infra/conf/shadowsocks.go
 +++ b/infra/conf/shadowsocks.go
 @@ -1,3 +1,5 @@
@@ -996,7 +1965,7 @@ index a4ca671..a87d31f 100644
  import (
 diff --git a/infra/conf/testdata/lite-passwall.json b/infra/conf/testdata/lite-passwall.json
 new file mode 100644
-index 0000000..e644dff
+index 0000000..8578315
 --- /dev/null
 +++ b/infra/conf/testdata/lite-passwall.json
 @@ -0,0 +1,17 @@
@@ -1009,8 +1978,8 @@ index 0000000..e644dff
 +    {"port": 1041, "protocol": "tunnel", "streamSettings": {"sockopt": {"tproxy": "tproxy"}}, "sniffing": {"enabled": false}, "settings": {"allowedNetwork": "udp", "followRedirect": true}, "tag": "udp_redir"}
 +  ],
 +  "outbounds": [
-+    {"mux": {"enabled": false}, "settings": {"flow": "xtls-rprx-vision", "encryption": "none", "id": "11111111-1111-4111-8111-111111111111", "port": 443, "address": "example.com", "level": 0}, "streamSettings": {"method": "raw", "sockopt": {"domainStrategy": "UseIP", "mark": 255}, "realitySettings": {"publicKey": "J452k2kvBdGC2BAUF9uxMGdxxC6DEqu2C2lOiisVJBc", "fingerprint": "chrome", "spiderX": "/", "serverName": "example.com", "shortId": "abcd"}, "security": "reality"}, "protocol": "vless", "tag": "aS5ilRJG:vps"},
-+    {"streamSettings": {"sockopt": {"mark": 255, "domainStrategy": "UseIP"}}, "settings": {"finalRules": [{"action": "allow"}]}, "protocol": "freedom", "tag": "direct"},
++    {"settings": {"flow": "xtls-rprx-vision", "encryption": "none", "id": "11111111-1111-4111-8111-111111111111", "port": 443, "address": "example.com", "level": 0}, "streamSettings": {"method": "raw", "sockopt": {"domainStrategy": "UseIP", "mark": 255}, "realitySettings": {"publicKey": "J452k2kvBdGC2BAUF9uxMGdxxC6DEqu2C2lOiisVJBc", "fingerprint": "chrome", "spiderX": "/", "serverName": "example.com", "shortId": "abcd"}, "security": "reality"}, "protocol": "vless", "tag": "aS5ilRJG:vps"},
++    {"streamSettings": {"sockopt": {"mark": 255, "domainStrategy": "UseIP"}}, "settings": {"firewall": [{"action": "allow"}]}, "protocol": "freedom", "tag": "direct"},
 +    {"protocol": "blackhole", "tag": "blackhole"}
 +  ],
 +  "version": {"min": "26.7.11"},
@@ -1018,7 +1987,7 @@ index 0000000..e644dff
 +  "routing": {"rules": [{"network": "tcp,udp", "ruleTag": "default", "outboundTag": "aS5ilRJG:vps"}], "domainStrategy": "AsIs", "domainMatcher": "hybrid"}
 +}
 diff --git a/infra/conf/transport_finalmask.go b/infra/conf/transport_finalmask.go
-index 6f32923..8d10361 100644
+index ad51b69..32f1c81 100644
 --- a/infra/conf/transport_finalmask.go
 +++ b/infra/conf/transport_finalmask.go
 @@ -1,3 +1,5 @@
@@ -1027,8 +1996,34 @@ index 6f32923..8d10361 100644
  package conf
  
  import (
+@@ -20,7 +22,6 @@ import (
+ 	"github.com/xtls/xray-core/common/geodata"
+ 	xlua "github.com/xtls/xray-core/common/lua"
+ 	"github.com/xtls/xray-core/common/net"
+-	"github.com/xtls/xray-core/common/serial"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/finalmask/filter"
+ 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
+@@ -119,17 +120,6 @@ func (c *ProxyProtocol) Build() (proto.Message, error) {
+ 	return &proxyprotocol.Config{Version: version}, nil
+ }
+ 
+-func addProxyProtocolMask(config *internet.StreamConfig, version uint32) {
+-	mask := serial.ToTypedMessage(&proxyprotocol.Config{Version: version})
+-	for _, existing := range config.Tcpmasks {
+-		if existing.Type == mask.Type {
+-			return
+-		}
+-	}
+-	// Put the header directly on the socket, before the other masks.
+-	config.Tcpmasks = append(config.Tcpmasks, mask)
+-}
+-
+ type Filter struct {
+ 	BlockedSourceIPs []string `json:"blockedSourceIPs"`
+ 	AllowedSourceIPs []string `json:"allowedSourceIPs"`
 diff --git a/infra/conf/transport_finalmask_filter_test.go b/infra/conf/transport_finalmask_filter_test.go
-index 63618cf..fa20b6c 100644
+index 37d02c9..a52de14 100644
 --- a/infra/conf/transport_finalmask_filter_test.go
 +++ b/infra/conf/transport_finalmask_filter_test.go
 @@ -1,3 +1,5 @@
@@ -1048,7 +2043,7 @@ index d0c72d8..c0fce70 100644
  
  import (
 diff --git a/infra/conf/transport_finalmask_xmc_test.go b/infra/conf/transport_finalmask_xmc_test.go
-index 5d42574..b35e656 100644
+index 1404045..eec156c 100644
 --- a/infra/conf/transport_finalmask_xmc_test.go
 +++ b/infra/conf/transport_finalmask_xmc_test.go
 @@ -1,3 +1,5 @@
@@ -1058,7 +2053,7 @@ index 5d42574..b35e656 100644
  
  import (
 diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
-index efee036..ffd8339 100644
+index aed514d..4b70d82 100644
 --- a/infra/conf/transport_internet.go
 +++ b/infra/conf/transport_internet.go
 @@ -1,3 +1,5 @@
@@ -1069,20 +2064,21 @@ index efee036..ffd8339 100644
  import (
 diff --git a/infra/conf/transport_internet_lite.go b/infra/conf/transport_internet_lite.go
 new file mode 100644
-index 0000000..e028567
+index 0000000..8d6c0d9
 --- /dev/null
 +++ b/infra/conf/transport_internet_lite.go
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,107 @@
 +//go:build xray_lite
 +
 +package conf
 +
 +import (
++	"strings"
++
 +	"github.com/xtls/xray-core/common/errors"
 +	"github.com/xtls/xray-core/common/serial"
 +	"github.com/xtls/xray-core/transport/internet"
 +	"google.golang.org/protobuf/proto"
-+	"strings"
 +)
 +
 +type TransportProtocol string
@@ -1090,7 +2086,7 @@ index 0000000..e028567
 +func (p TransportProtocol) Build() (string, error) {
 +	switch strings.ToLower(string(p)) {
 +	case "raw", "tcp":
-+		return "tcp", nil
++		return "raw", nil
 +	default:
 +		return "", errors.New("transport excluded from xray_lite: ", p)
 +	}
@@ -1120,7 +2116,7 @@ index 0000000..e028567
 +}
 +
 +func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
-+	config := &internet.StreamConfig{Port: uint32(c.Port), ProtocolName: "tcp"}
++	config := &internet.StreamConfig{Port: uint32(c.Port), ProtocolName: "raw"}
 +	if c.Address != nil {
 +		config.Address = c.Address.Build()
 +	}
@@ -1168,7 +2164,7 @@ index 0000000..e028567
 +		if err != nil {
 +			return nil, err
 +		}
-+		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{ProtocolName: "tcp", Settings: serial.ToTypedMessage(ts)})
++		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{ProtocolName: "raw", Settings: serial.ToTypedMessage(ts)})
 +	}
 +	if c.SocketSettings != nil {
 +		ss, err := c.SocketSettings.Build()
@@ -1180,7 +2176,7 @@ index 0000000..e028567
 +	return config, nil
 +}
 diff --git a/infra/conf/transport_method.go b/infra/conf/transport_method.go
-index 826d074..73ab8b5 100644
+index 581e38f..806446d 100644
 --- a/infra/conf/transport_method.go
 +++ b/infra/conf/transport_method.go
 @@ -1,3 +1,5 @@
@@ -1189,7 +2185,7 @@ index 826d074..73ab8b5 100644
  package conf
  
  import (
-@@ -11,258 +13,24 @@ import (
+@@ -11,24 +13,17 @@ import (
  	"math/big"
  	"net/netip"
  	"net/url"
@@ -1210,11 +2206,11 @@ index 826d074..73ab8b5 100644
  	"github.com/xtls/xray-core/transport/internet/hysteria"
  	"github.com/xtls/xray-core/transport/internet/kcp"
  	"github.com/xtls/xray-core/transport/internet/masque"
+-	"github.com/xtls/xray-core/transport/internet/raw"
  	"github.com/xtls/xray-core/transport/internet/splithttp"
--	"github.com/xtls/xray-core/transport/internet/tcp"
  	"github.com/xtls/xray-core/transport/internet/websocket"
  	"github.com/xtls/xray-core/transport/internet/xdrive"
- 	"golang.org/x/net/http/httpguts"
+@@ -36,233 +31,6 @@ import (
  	"google.golang.org/protobuf/proto"
  )
  
@@ -1427,7 +2423,7 @@ index 826d074..73ab8b5 100644
 -
 -// Build implements Buildable.
 -func (c *TCPConfig) Build() (proto.Message, error) {
--	config := new(tcp.Config)
+-	config := new(raw.Config)
 -	if len(c.HeaderConfig) > 0 {
 -		headerConfig, _, err := tcpHeaderLoader.Load(c.HeaderConfig)
 -		if err != nil {
@@ -1448,7 +2444,7 @@ index 826d074..73ab8b5 100644
  type SplitHTTPConfig struct {
  	Host                 string            `json:"host"`
  	Path                 string            `json:"path"`
-@@ -976,16 +744,6 @@ func parseWarpPrivateKey(s string) ([]byte, error) {
+@@ -979,16 +747,6 @@ func parseWarpPrivateKey(s string) ([]byte, error) {
  	return x509.MarshalPKCS8PrivateKey(ecKey)
  }
  
@@ -1467,24 +2463,25 @@ index 826d074..73ab8b5 100644
  	Service           string          `json:"service"`
 diff --git a/infra/conf/transport_raw.go b/infra/conf/transport_raw.go
 new file mode 100644
-index 0000000..7416c60
+index 0000000..276f667
 --- /dev/null
 +++ b/infra/conf/transport_raw.go
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,253 @@
 +package conf
 +
 +import (
 +	"encoding/json"
++	"sort"
++	"strings"
++
 +	"github.com/xtls/xray-core/common/errors"
 +	"github.com/xtls/xray-core/common/platform/filesystem"
 +	"github.com/xtls/xray-core/common/serial"
 +	"github.com/xtls/xray-core/common/utils"
 +	"github.com/xtls/xray-core/transport/internet/headers/http"
 +	"github.com/xtls/xray-core/transport/internet/headers/noop"
-+	"github.com/xtls/xray-core/transport/internet/tcp"
++	"github.com/xtls/xray-core/transport/internet/raw"
 +	"google.golang.org/protobuf/proto"
-+	"sort"
-+	"strings"
 +)
 +
 +type NoOpConnectionAuthenticator struct{}
@@ -1696,7 +2693,7 @@ index 0000000..7416c60
 +
 +// Build implements Buildable.
 +func (c *TCPConfig) Build() (proto.Message, error) {
-+	config := new(tcp.Config)
++	config := new(raw.Config)
 +	if len(c.HeaderConfig) > 0 {
 +		headerConfig, _, err := tcpHeaderLoader.Load(c.HeaderConfig)
 +		if err != nil {
@@ -1738,7 +2735,7 @@ index 00e5387..ff3981e 100644
  	config.Certificate = make([]*tls.Certificate, len(c.Certs))
  	for idx, certConf := range c.Certs {
 diff --git a/infra/conf/transport_test.go b/infra/conf/transport_test.go
-index 44ce2af..587b459 100644
+index 228e09e..5daa0e2 100644
 --- a/infra/conf/transport_test.go
 +++ b/infra/conf/transport_test.go
 @@ -1,3 +1,5 @@
@@ -1748,7 +2745,7 @@ index 44ce2af..587b459 100644
  
  import (
 diff --git a/infra/conf/trojan.go b/infra/conf/trojan.go
-index 0848137..912b9b3 100644
+index 4a07df8..342d622 100644
 --- a/infra/conf/trojan.go
 +++ b/infra/conf/trojan.go
 @@ -1,3 +1,5 @@
@@ -1758,7 +2755,7 @@ index 0848137..912b9b3 100644
  
  import (
 diff --git a/infra/conf/tun.go b/infra/conf/tun.go
-index 163a895..58052e8 100644
+index 1677e94..6432521 100644
 --- a/infra/conf/tun.go
 +++ b/infra/conf/tun.go
 @@ -1,3 +1,5 @@
@@ -1768,7 +2765,7 @@ index 163a895..58052e8 100644
  
  import (
 diff --git a/infra/conf/tun_test.go b/infra/conf/tun_test.go
-index 2516207..d98574c 100644
+index 6360d4c..ed82b84 100644
 --- a/infra/conf/tun_test.go
 +++ b/infra/conf/tun_test.go
 @@ -1,3 +1,5 @@
@@ -1778,16 +2775,16 @@ index 2516207..d98574c 100644
  
  import (
 diff --git a/infra/conf/vless.go b/infra/conf/vless.go
-index 1e435d9..89b38b6 100644
+index b17dce7..f54e1e5 100644
 --- a/infra/conf/vless.go
 +++ b/infra/conf/vless.go
-@@ -3,217 +3,17 @@ package conf
+@@ -3,176 +3,18 @@ package conf
  import (
  	"encoding/base64"
  	"encoding/json"
 -	"path/filepath"
 -	"runtime"
--	"strconv"
+ 	"strconv"
  	"strings"
 -	"syscall"
  
@@ -1885,56 +2882,15 @@ index 1e435d9..89b38b6 100644
 -		return nil, err
 -	}
 -
--	config.Decryption = c.Decryption
--	if !func() bool {
--		s := strings.Split(config.Decryption, ".")
--		if len(s) < 4 || s[0] != "mlkem768x25519plus" {
--			return false
--		}
--		switch s[1] {
--		case "native":
--		case "xorpub":
--			config.XorMode = 1
--		case "random":
--			config.XorMode = 2
--		default:
--			return false
--		}
--		t := strings.SplitN(strings.TrimSuffix(s[2], "s"), "-", 2)
--		i, err := strconv.Atoi(t[0])
--		if err != nil {
--			return false
--		}
--		config.SecondsFrom = int64(i)
--		if len(t) == 2 {
--			i, err := strconv.Atoi(t[1])
--			if err != nil {
--				return false
--			}
--			config.SecondsTo = int64(i)
--		}
--		padding := 0
--		for _, r := range s[3:] {
--			if len(r) < 20 {
--				padding += len(r) + 1
--				continue
--			}
--			if b, _ := base64.RawURLEncoding.DecodeString(r); len(b) != 32 && len(b) != 64 {
--				return false
--			}
--		}
--		config.Decryption = config.Decryption[27+len(s[2]):]
--		if padding > 0 {
--			config.Padding = config.Decryption[:padding-1]
--			config.Decryption = config.Decryption[padding:]
--		}
--		return true
--	}() && config.Decryption != "none" {
--		if config.Decryption == "" {
--			return nil, errors.New(`VLESS settings: please add/set "decryption":"none" to every settings`)
--		}
--		return nil, errors.New(`VLESS settings: unsupported "decryption": ` + config.Decryption)
+-	dec, err := parseVLESSEncryption(c.Decryption, false)
+-	if err != nil {
+-		return nil, err
 -	}
+-	config.Decryption = dec.key
+-	config.Padding = dec.padding
+-	config.XorMode = dec.xorMode
+-	config.SecondsFrom = dec.secondsFrom
+-	config.SecondsTo = dec.secondsTo
 -
 -	if config.Decryption != "none" && c.Fallbacks != nil {
 -		return nil, errors.New(`VLESS settings: "fallbacks" can not be used together with "decryption"`)
@@ -2001,16 +2957,15 @@ index 1e435d9..89b38b6 100644
  	Sniffing *SniffingConfig `json:"sniffing"`
 diff --git a/infra/conf/vless_inbound.go b/infra/conf/vless_inbound.go
 new file mode 100644
-index 0000000..fd207b7
+index 0000000..e4a1beb
 --- /dev/null
 +++ b/infra/conf/vless_inbound.go
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,174 @@
 +//go:build !xray_lite
 +
 +package conf
 +
 +import (
-+	"encoding/base64"
 +	"encoding/json"
 +	"path/filepath"
 +	"runtime"
@@ -2111,56 +3066,15 @@ index 0000000..fd207b7
 +		return nil, err
 +	}
 +
-+	config.Decryption = c.Decryption
-+	if !func() bool {
-+		s := strings.Split(config.Decryption, ".")
-+		if len(s) < 4 || s[0] != "mlkem768x25519plus" {
-+			return false
-+		}
-+		switch s[1] {
-+		case "native":
-+		case "xorpub":
-+			config.XorMode = 1
-+		case "random":
-+			config.XorMode = 2
-+		default:
-+			return false
-+		}
-+		t := strings.SplitN(strings.TrimSuffix(s[2], "s"), "-", 2)
-+		i, err := strconv.Atoi(t[0])
-+		if err != nil {
-+			return false
-+		}
-+		config.SecondsFrom = int64(i)
-+		if len(t) == 2 {
-+			i, err := strconv.Atoi(t[1])
-+			if err != nil {
-+				return false
-+			}
-+			config.SecondsTo = int64(i)
-+		}
-+		padding := 0
-+		for _, r := range s[3:] {
-+			if len(r) < 20 {
-+				padding += len(r) + 1
-+				continue
-+			}
-+			if b, _ := base64.RawURLEncoding.DecodeString(r); len(b) != 32 && len(b) != 64 {
-+				return false
-+			}
-+		}
-+		config.Decryption = config.Decryption[27+len(s[2]):]
-+		if padding > 0 {
-+			config.Padding = config.Decryption[:padding-1]
-+			config.Decryption = config.Decryption[padding:]
-+		}
-+		return true
-+	}() && config.Decryption != "none" {
-+		if config.Decryption == "" {
-+			return nil, errors.New(`VLESS settings: please add/set "decryption":"none" to every settings`)
-+		}
-+		return nil, errors.New(`VLESS settings: unsupported "decryption": ` + config.Decryption)
++	dec, err := parseVLESSEncryption(c.Decryption, false)
++	if err != nil {
++		return nil, err
 +	}
++	config.Decryption = dec.key
++	config.Padding = dec.padding
++	config.XorMode = dec.xorMode
++	config.SecondsFrom = dec.secondsFrom
++	config.SecondsTo = dec.secondsTo
 +
 +	if config.Decryption != "none" && c.Fallbacks != nil {
 +		return nil, errors.New(`VLESS settings: "fallbacks" can not be used together with "decryption"`)
@@ -2222,7 +3136,7 @@ index 0000000..fd207b7
 +	return config, nil
 +}
 diff --git a/infra/conf/vless_test.go b/infra/conf/vless_test.go
-index 8c85fde..a4fe0b2 100644
+index cfb97b3..a1c86ff 100644
 --- a/infra/conf/vless_test.go
 +++ b/infra/conf/vless_test.go
 @@ -1,3 +1,5 @@
@@ -2232,7 +3146,7 @@ index 8c85fde..a4fe0b2 100644
  
  import (
 diff --git a/infra/conf/vmess.go b/infra/conf/vmess.go
-index 6ff2746..d699b8a 100644
+index 7eddafe..f6b42b2 100644
 --- a/infra/conf/vmess.go
 +++ b/infra/conf/vmess.go
 @@ -1,3 +1,5 @@
@@ -2242,7 +3156,7 @@ index 6ff2746..d699b8a 100644
  
  import (
 diff --git a/infra/conf/vmess_test.go b/infra/conf/vmess_test.go
-index b94db83..feb0b33 100644
+index 6452354..62c9778 100644
 --- a/infra/conf/vmess_test.go
 +++ b/infra/conf/vmess_test.go
 @@ -1,3 +1,5 @@
@@ -2252,7 +3166,7 @@ index b94db83..feb0b33 100644
  
  import (
 diff --git a/infra/conf/wireguard.go b/infra/conf/wireguard.go
-index f489d38..8de7024 100644
+index bda4c7a..153e152 100644
 --- a/infra/conf/wireguard.go
 +++ b/infra/conf/wireguard.go
 @@ -1,3 +1,5 @@
@@ -2262,17 +3176,17 @@ index f489d38..8de7024 100644
  
  import (
 diff --git a/infra/conf/xray.go b/infra/conf/xray.go
-index 2c94ce5..ef25f99 100644
+index 1515948..2cdb9f0 100644
 --- a/infra/conf/xray.go
 +++ b/infra/conf/xray.go
-@@ -16,48 +16,7 @@ import (
+@@ -16,48 +16,8 @@ import (
  	"github.com/xtls/xray-core/common/serial"
- 	core "github.com/xtls/xray-core/core"
+ 	"github.com/xtls/xray-core/core/configpb"
  	"github.com/xtls/xray-core/proxy/freedom"
 -	"github.com/xtls/xray-core/proxy/masque"
 -	"github.com/xtls/xray-core/proxy/vless"
 -	"github.com/xtls/xray-core/proxy/vless/inbound"
--	"github.com/xtls/xray-core/proxy/vless/outbound"
+ 	"github.com/xtls/xray-core/proxy/vless/outbound"
  	"github.com/xtls/xray-core/transport/internet"
 -	"google.golang.org/protobuf/proto"
 -)
@@ -2314,38 +3228,24 @@ index 2c94ce5..ef25f99 100644
  )
  
  type SniffingConfig struct {
-@@ -210,10 +169,7 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
+@@ -186,10 +146,7 @@ func (c *InboundDetourConfig) Build() (*configpb.InboundHandlerConfig, error) {
  	if err != nil {
  		return nil, errors.New("failed to build inbound handler for protocol ", c.Protocol).Base(err)
  	}
 -	if _, ok := ts.(*masque.ServerConfig); !ok && receiverSettings.StreamSettings != nil && receiverSettings.StreamSettings.ProtocolName == "masque" {
 -		return nil, errors.New("the masque transport can only be used by the masque inbound")
 -	}
--	if err := validateXDrive(ts, receiverSettings.StreamSettings, nil, receiverSettings.PortList); err != nil {
+-	if err := validateXDrive(ts, receiverSettings.StreamSettings, receiverSettings.PortList); err != nil {
 +	if err := validateInboundTransport(ts, receiverSettings); err != nil {
  		return nil, err
  	}
  
-@@ -247,77 +203,6 @@ func requiresTransportSecurity(address *Address) bool {
- 	return !geodata.GetPrivateDomainMatcher().MatchAny(domain)
- }
+@@ -237,66 +194,7 @@ func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *pr
+ 		}
+ 	}
  
--func validateOutboundTransportSecurity(rawConfig interface{}, senderSettings *proxyman.SenderConfig) error {
--	if senderSettings.StreamSettings != nil && senderSettings.StreamSettings.GetSecurityType() != "" {
--		return nil
--	}
--
--	if vlessCfg, ok := rawConfig.(*VLessOutboundConfig); ok {
--		if vlessCfg.Encryption != "" && vlessCfg.Encryption != "none" {
--			return nil
--		}
--		if requiresTransportSecurity(vlessCfg.Address) {
--			return errors.New("vless without TLS or other encryption is prohibited unless the server address is a private IP or domain")
--		}
--	}
--
 -	if tjCfg, ok := rawConfig.(*TrojanClientConfig); ok {
--		if requiresTransportSecurity(tjCfg.Servers[0].Address) {
+-		if requiresTransportSecurity(&tjCfg.Address) {
 -			return errors.New("trojan without TLS is prohibited unless the server address is a private IP or domain")
 -		}
 -	}
@@ -2353,8 +3253,8 @@ index 2c94ce5..ef25f99 100644
 -	return nil
 -}
 -
--// validateXDrive allows only VLESS with encryption on xdrive, and on the client Mux.Cool for every connection
--func validateXDrive(ts proto.Message, ss *internet.StreamConfig, ms *proxyman.MultiplexingConfig, pl *net.PortList) error {
+-// validateXDrive allows only encrypted VLESS on xdrive, with native multiplex on every client connection.
+-func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList) error {
 -	if ss == nil || ss.ProtocolName != "xdrive" {
 -		return nil
 -	}
@@ -2371,9 +3271,14 @@ index 2c94ce5..ef25f99 100644
 -		if account.Encryption == "none" {
 -			return errors.New(`the xdrive transport needs VLESS "encryption", run "xray vlessenc" to get one`)
 -		}
--		// reverse opens its own mux
--		if account.Reverse == nil && (ms == nil || !ms.Enabled || ms.Concurrency < 0 || ms.XudpConcurrency < 0 || ms.XudpProxyUDP443 == "skip") {
--			return errors.New(`the xdrive transport needs "mux" enabled, with no negative "concurrency" or "xudpConcurrency" and no "xudpProxyUDP443":"skip"`)
+-		// Reverse opens its own multiplexed connection.
+-		if account.Reverse == nil {
+-			if c.Multiplex == nil {
+-				c.Multiplex = &vless.Multiplex{MaxInnerConns: 128}
+-			}
+-			if c.Multiplex.XudpProxyUDP443 == "skip" {
+-				return errors.New(`the xdrive transport does not support "xudpProxyUDP443":"skip"`)
+-			}
 -		}
 -		if account.Testpre != 0 {
 -			return errors.New(`the xdrive transport doesn't support VLESS "testpre"`)
@@ -2399,19 +3304,11 @@ index 2c94ce5..ef25f99 100644
 -		return errors.New("the xdrive transport can only be used by VLESS")
 -	}
 -	return nil
--}
--
++	return validateOtherOutboundSecurity(rawConfig)
+ }
+ 
  // Build implements Buildable.
- func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
- 	if c.ProxySettings != nil {
-@@ -396,15 +281,12 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
- 	if err != nil {
- 		return nil, errors.New("failed to build outbound handler for protocol ", c.Protocol).Base(err)
- 	}
--	if err := validateXDrive(ts, senderSettings.StreamSettings, senderSettings.MultiplexSettings, nil); err != nil {
--		return nil, err
--	}
- 	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {
+@@ -385,8 +283,8 @@ func (c *OutboundDetourConfig) Build() (*configpb.OutboundHandlerConfig, error)
  		return nil, err
  	}
  
@@ -2421,9 +3318,9 @@ index 2c94ce5..ef25f99 100644
 +		return nil, err
  	}
  
- 	if fc, ok := ts.(*freedom.Config); ok {
+ 	if _, ok := rawConfig.(*BlackholeConfig); ok {
 diff --git a/infra/conf/xray_test.go b/infra/conf/xray_test.go
-index 890b80e..1bee1a2 100644
+index e229c23..2187c2c 100644
 --- a/infra/conf/xray_test.go
 +++ b/infra/conf/xray_test.go
 @@ -1,3 +1,5 @@
@@ -2432,52 +3329,79 @@ index 890b80e..1bee1a2 100644
  package conf_test
  
  import (
-diff --git a/main/distro/all/all.go b/main/distro/all/all.go
-index 840d0e1..dbad1a2 100644
---- a/main/distro/all/all.go
-+++ b/main/distro/all/all.go
-@@ -1,3 +1,5 @@
+diff --git a/main/commands_full.go b/main/commands_full.go
+new file mode 100644
+index 0000000..2c3fcbf
+--- /dev/null
++++ b/main/commands_full.go
+@@ -0,0 +1,9 @@
 +//go:build !xray_lite
 +
- package all
++package main
++
++import "github.com/xtls/xray-core/main/commands/all"
++
++func init() {
++	extraCommands = all.Commands
++}
+diff --git a/main/main.go b/main/main.go
+index 2c16854..4525f54 100644
+--- a/main/main.go
++++ b/main/main.go
+@@ -4,16 +4,17 @@ import (
+ 	"flag"
+ 	"os"
  
- import (
-diff --git a/main/distro/all/lite.go b/main/distro/all/lite.go
-new file mode 100644
-index 0000000..ba3da8d
---- /dev/null
-+++ b/main/distro/all/lite.go
-@@ -0,0 +1,27 @@
-+//go:build xray_lite
+-	"github.com/xtls/xray-core/main/commands/all"
+ 	"github.com/xtls/xray-core/main/commands/base"
+ )
+ 
++var extraCommands []*base.Command
 +
-+// The lite distribution deliberately registers only the client features used by Passwall.
-+package all
-+
-+import (
-+	_ "github.com/xtls/xray-core/app/dispatcher"
-+	_ "github.com/xtls/xray-core/app/log"
-+	_ "github.com/xtls/xray-core/app/policy"
-+	_ "github.com/xtls/xray-core/app/proxyman/inbound"
-+	_ "github.com/xtls/xray-core/app/proxyman/outbound"
-+	_ "github.com/xtls/xray-core/app/router"
-+	_ "github.com/xtls/xray-core/main/confloader/external"
-+	_ "github.com/xtls/xray-core/main/json"
-+	_ "github.com/xtls/xray-core/proxy/blackhole"
-+	_ "github.com/xtls/xray-core/proxy/dokodemo"
-+	_ "github.com/xtls/xray-core/proxy/freedom"
-+	_ "github.com/xtls/xray-core/proxy/socks"
-+	_ "github.com/xtls/xray-core/proxy/vless/outbound"
-+	_ "github.com/xtls/xray-core/transport/internet/headers/http"
-+	_ "github.com/xtls/xray-core/transport/internet/headers/noop"
-+	_ "github.com/xtls/xray-core/transport/internet/reality"
-+	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
-+	_ "github.com/xtls/xray-core/transport/internet/tcp"
-+	_ "github.com/xtls/xray-core/transport/internet/tls"
-+	_ "github.com/xtls/xray-core/transport/internet/udp"
-+)
+ func main() {
+ 	os.Args = getArgsV4Compatible()
+ 
+ 	base.RootCommand.Long = "Xray is a platform for building proxies."
+ 	base.RootCommand.Commands = append(base.RootCommand.Commands, cmdRun, cmdVersion)
+-	base.RootCommand.Commands = append(base.RootCommand.Commands, all.Commands...)
++	base.RootCommand.Commands = append(base.RootCommand.Commands, extraCommands...)
+ 	base.Execute()
+ }
+ 
+diff --git a/main/run_test.go b/main/run_test.go
+index d442bb0..e8132ba 100644
+--- a/main/run_test.go
++++ b/main/run_test.go
+@@ -19,7 +19,12 @@ func TestRunConfigCommands(t *testing.T) {
+ 		return
+ 	}
+ 	dir := t.TempDir()
+-	config := filepath.Join(dir, "config.yaml")
++	configName, convertCode := "config.yaml", 0
++	if len(extraCommands) == 0 {
++		// The lite CLI accepts JSON and rejects the omitted convert command.
++		configName, convertCode = "config.json", 2
++	}
++	config := filepath.Join(dir, configName)
+ 	script := filepath.Join(dir, "config.lua")
+ 	binary := filepath.Join(dir, "config.pb")
+ 	message := filepath.Join(dir, "user.tmsg")
+@@ -53,9 +58,9 @@ func TestRunConfigCommands(t *testing.T) {
+ 		{"dump", []string{"run", "-dump", "-c", config}, 0, nil},
+ 		{"stdin pipe", []string{"run", "-test", "-c", "stdin:"}, 0, nil},
+ 		{"stdin file", []string{"run", "-test", "-c", "stdin:"}, 0, file},
+-		{"convert json", []string{"convert", "json", message}, 0, nil},
+-		{"convert pb", []string{"convert", "pb", "-debug", config}, 0, nil},
+-		{"convert pb stdin", []string{"convert", "pb", "-debug", "stdin:"}, 0, file},
++		{"convert json", []string{"convert", "json", message}, convertCode, nil},
++		{"convert pb", []string{"convert", "pb", "-debug", config}, convertCode, nil},
++		{"convert pb stdin", []string{"convert", "pb", "-debug", "stdin:"}, convertCode, file},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 diff --git a/tools/lite/smoke.py b/tools/lite/smoke.py
 new file mode 100644
-index 0000000..755b646
+index 0000000..d2ddd33
 --- /dev/null
 +++ b/tools/lite/smoke.py
 @@ -0,0 +1,230 @@
@@ -2616,7 +3540,7 @@ index 0000000..755b646
 +            server = {
 +                'log': {'loglevel': 'error'},
 +                'inbounds': [{'listen': '127.0.0.1', 'port': server_port, 'protocol': 'vless', 'settings': {'clients': [{'id': node['settings']['id'], 'flow': 'xtls-rprx-vision'}], 'decryption': 'none'}, 'streamSettings': {'network': 'raw', 'security': 'reality', 'realitySettings': {'target': '127.0.0.1:' + str(tls_port), 'serverNames': ['localhost'], 'privateKey': private, 'shortIds': ['abcd']}}}],
-+                'outbounds': [{'protocol': 'freedom', 'settings': {'finalRules': [{'action': 'allow'}]}}]
++                'outbounds': [{'protocol': 'freedom', 'settings': {'firewall': [{'action': 'allow'}]}}]
 +            }
 +            # A separate reverse-only identity establishes a VLESS reverse bridge.
 +            reverse_id = '22222222-2222-4222-8222-222222222222'
@@ -2815,7 +3739,7 @@ index 0000000..a2dad5a
 +	return nil
 +}
 diff --git a/transport/internet/tls/ech.go b/transport/internet/tls/ech.go
-index 171b60b..1159c50 100644
+index bf898bb..a125a49 100644
 --- a/transport/internet/tls/ech.go
 +++ b/transport/internet/tls/ech.go
 @@ -1,3 +1,5 @@
@@ -2841,7 +3765,7 @@ index 0000000..cb3aa91
 +
 +func ApplyECH(*Config, *gotls.Config) error { return errors.New("ECH excluded from xray_lite") }
 diff --git a/transport/internet/tls/ech_test.go b/transport/internet/tls/ech_test.go
-index cf0d009..51017a3 100644
+index de8686b..d487fcb 100644
 --- a/transport/internet/tls/ech_test.go
 +++ b/transport/internet/tls/ech_test.go
 @@ -1,3 +1,5 @@

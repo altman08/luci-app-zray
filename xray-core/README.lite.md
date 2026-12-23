@@ -1,4 +1,4 @@
-# Passwall 专用精简构建（Xray 26.11.9）
+# Passwall 专用精简构建（Xray 26.12.22）
 
 `193-optional-passwall-lite.patch` 增加 `xray_lite` 构建标签。
 默认仍编译完整 Xray；在 menuconfig 的 xray-core 选项下开启
@@ -10,8 +10,9 @@ CONFIG_PACKAGE_xray-core_INCLUDE_LITE=y
 ```
 
 修改后重新编译 xray-core 即可，包安装路径仍是 `/usr/bin/xray`。
-无需改 Passwall 的配置生成代码或启动脚本。这里验证的是用户提供的配置组合；
-切换到被裁掉的协议/功能时，须使用完整版。
+本源的 Passwall 已支持新版 VLESS 出站的 `settings.multiplex` 配置。
+手写配置时请使用扁平的 `settings`，旧的 `settings.vnext` 已移除，出站顶层的 `mux` 会被忽略。
+需要使用被裁掉的协议或功能时，请选择完整版。
 
 ## 保留范围
 
@@ -32,19 +33,19 @@ SOCKS HTTP 回退与 VLESS 反向代理使用完整上游实现。后续进一�
 
 ## 实测体积
 
-2026-11-09，源码包 SHA256：
-`d5a47bed1b85e1cdfe3cb2f88a02e2db7144f0f8bee541d20b84fafa8fdf6c8d`。
+2026-12-23 实测，源码包 SHA256 为
+`afc60fed6a42fe60e9206ebf29a3137a84367ab7df68c9e99dee5acbd8e9152f`。
 
-完整版和精简版使用相同源码、Go 1.27.2、EIP93 overlay 和下列编译参数，
+完整版和精简版使用相同源码、Go 1.27.5、EIP93 overlay 和下列编译参数，
 仅后者增加 `-tags=xray_lite`。未使用 UPX。
 
 | Linux ARM64 静态 ELF | 字节 | MiB |
 | --- | ---: | ---: |
-| 完整版 | 30,081,148 | 28.69 |
-| 当前精简版（r3，保留 HTTP 回退与 VLESS 反向代理） | 15,532,156 | 14.81 |
-| 相比完整版减少 | 14,548,992 | 13.88（48.37%） |
+| 完整版 | 31,195,260 | 29.75 |
+| 精简版（保留 HTTP 回退与 VLESS 反向代理） | 15,794,300 | 15.06 |
+| 相比完整版减少 | 15,400,960 | 14.69（49.37%） |
 
-`go list -deps -tags=xray_lite ./main` 保留 `proxy/http` 和 `app/reverse`，
+`go list -deps -tags=xray_lite ./main` 保留 `proxy/http` 和 `proxy/vless/reverse`，
 排除了上述解析器、Lua、gRPC 和 miekg/dns。`go.mod` 仍保留完整版需要的模块条目，
 模块声明不代表代码被链接。
 
@@ -52,9 +53,9 @@ SOCKS HTTP 回退与 VLESS 反向代理使用完整上游实现。后续进一�
 
 | 内容 | MiB |
 | --- | ---: |
-| 机器码 `.text`，包括 Go runtime、TLS/uTLS/REALITY、Xray 等 | 6.26 |
-| Go 函数、文件、PC 定位信息 `.gopclntab` | 5.51 |
-| Go 类型和反射信息 `.go.type` | 1.56 |
+| 机器码 `.text`，包括 Go runtime、TLS/uTLS/REALITY、Xray 等 | 6.38 |
+| Go 函数、文件、PC 定位信息 `.gopclntab` | 5.60 |
+| Go 类型和反射信息 `.go.type` | 1.59 |
 | 其余常量、数据、对齐及 ELF 结构 | 1.49 |
 
 函数表和类型信息随保留代码增减，并非所有 Go 程序都固定需要这么大；标准 `-s -w`
@@ -67,33 +68,31 @@ ARM64 设备实际内存和吞吐尚未实测。二进制体积变化不能直�
 ## 验证记录
 
 - 四个补丁依次在哈希匹配的干净上游源码包上 `patch -p1 --fuzz=0` 成功。
-- 从重新打补丁的干净源码编译，交付 ARM64 文件与开发树构建逐字节相同。
+- x86_64、ARM64、ARMv7 的完整版和精简版均编译成功。ARM64 构建加载了 EIP93 overlay。
 - `file` / `readelf` 确认 ARM aarch64、静态链接、已 strip，无 ELF interpreter。
-- 用户配置的脱敏样本在 `infra/conf/testdata/lite-passwall.json`。
-  完整和精简版生成的 core protobuf 配置逐字节相同（1213 字节），SHA256：
-  `da8cfb6dcc8e546db4990404d29e64638272798378b8ba98c5582b18a73ca010`。
+- 使用 `infra/conf/testdata/lite-passwall.json` 样本，原版上游、完整版和精简版生成的
+  protobuf 配置逐字节相同（1212 字节），SHA256 为
+  `f292f309012fa1674d35a279d119cef64dc9055ddf3df47406ad66f521ba0390`。
 - 精简 `infra/conf` 测试通过，覆盖原始目标地址、REDIRECT/TPROXY、mark、UseIP、
-  REALITY、环境变量、被裁功能拒绝以及公开 VLESS 无加密检查。
-- 完整版配置回归、YAML/TOML 加载回归、精简版网络/IP 路由选定用例通过。
-  精简版额外测试覆盖格式拒绝、ECH 拒绝。
-  未运行依赖外部 GeoSite/GeoIP 数据文件的用例。
+  REALITY、环境变量、TCP 别名映射到 RAW、VLESS Multiplex、被裁功能拒绝以及公开 VLESS 无加密检查。
+- 两个版本均通过核心、命令行、配置和路由短测试。完整版可加载 YAML/TOML，精简版拒绝这些格式和 ECH。
+  完整版的联网测试 `TestECHDial` 查询 `1.1.1.1` 超时，未打补丁的上游源码也出现相同超时。
 - 本机精简客户端与完整版服务端互通：REALITY/Vision 下 1 MiB TCP 随机数据
   SHA256 一致、1 MiB TLS 1.3 应用流量一致、UDP/XUDP 的 1/512/1400/4096 字节
   回显一致；TCP REDIRECT 和 UDP TPROXY 监听成功。
-- 交付的 ARM64 二进制在 QEMU 7.2 中运行 `version` 和原配置的 `run -test`
-  成功，且同样通过上述 TCP、TLS 1.3 和 UDP/XUDP 互通测试（服务端仍为本机完整版）。
-- ARM64/QEMU 实测 SOCKS 同端口 HTTP CONNECT 回退经 REALITY/Vision 转发 64 KiB 数据成功。
-- ARM64/QEMU 实测完整版服务端经 VLESS 反向隧道，到精简客户端 direct 出站的 64 KiB 回显成功。
+- ARM64 和 ARMv7 的两个版本在 QEMU 7.2 中均通过 `version` 和样本配置的 `run -test`。
+  两种架构的精简客户端都通过上述 TCP、TLS 1.3 和 UDP/XUDP 互通测试，服务端为本机完整版。
+- SOCKS 同端口 HTTP CONNECT 回退和 VLESS 反向代理在三种架构上均通过 64 KiB 回显测试。
 - SOCKS server.go 与 VLESS outbound.go 在打补丁后与上游逐字节相同。
-- 新开关 `CONFIG_PACKAGE_xray-core_INCLUDE_LITE` 通过 Kconfig 解析、启用/禁用构建标签检查；
-  `PKG_CONFIG_DEPENDS` 同步使用新名称。
+- 使用 OpenWrt 的 `golang-build.sh` 在 x86_64 主机上验证了两个版本的构建和配置加载，未打包 APK。
 - 没有修改本机防火墙；真实 Passwall 防火墙重定向和 AN7581 EIP93 硬件/IRQ、
   设备吞吐及负载内存仍须上机验证，不能从本机测试推断。
 
 测试命令（在打补丁后的源码目录）：
 
 ```sh
-go test -tags=xray_lite -short ./infra/conf ./infra/conf/serial ./proxy/socks ./proxy/vless/outbound
+go test -short ./core ./main ./infra/conf ./infra/conf/serial
+go test -tags=xray_lite -short ./core ./main ./infra/conf ./infra/conf/serial ./proxy/socks ./proxy/vless/multiplex
 go test -tags=xray_lite -short ./app/router \
   -run 'Test(RoutingRule|LocalOSRule|SimpleRouter|IPOnDemand|IPIfNonMatch)'
 python3 tools/lite/smoke.py /path/to/xray-lite-amd64 /path/to/xray-full-amd64
@@ -105,7 +104,7 @@ python3 tools/lite/smoke.py /path/to/xray-lite-amd64 /path/to/xray-full-amd64
 
 ## 独立交叉编译
 
-使用 Go 1.27.2，源码先按序应用本目录全部补丁。
+使用 Go 1.27.5，源码先按序应用本目录全部补丁。
 Go toolchain 若位于 GOMODCACHE 下，先复制到其外部目录，Go 禁止 overlay 替换
 GOMODCACHE 下的文件。无需修改共享 GOROOT。
 
@@ -114,12 +113,11 @@ python3 tools/eip93/overlay.py --go go --out "$PWD/.eip93-overlay"
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 \
   go build -buildvcs=false -trimpath -tags=xray_lite \
   -overlay="$PWD/.eip93-overlay/overlay.json" \
-  -ldflags='-s -w -buildid= -X github.com/xtls/xray-core/core.build=OpenWrt -X github.com/xtls/xray-core/core.version=26.11.9' \
+  -ldflags='-s -w -buildid= -X github.com/xtls/xray-core/core.build=OpenWrt' \
   -o xray-linux-arm64 ./main
 ```
 
 去掉 `-tags=xray_lite` 即为对比的完整版。
-交付文件位于工作区 `bin/xray-lite/26.11.9-r3/`，含原始静态二进制、gzip 和 SHA256SUMS。
 在设备上先运行 `./xray-linux-arm64 version`，再用真实配置
 `./xray-linux-arm64 run -test -c /tmp/etc/passwall/实际配置.json` 检查。
 确认后在 Passwall 的 Xray 可执行文件路径中选择它，或安装至 `/usr/bin/xray`。
