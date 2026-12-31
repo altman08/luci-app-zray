@@ -11,7 +11,19 @@ case "$mode:$variant" in
     *) echo "Unknown build mode: $mode $variant" >&2; exit 1 ;;
 esac
 
-[ ! -f setup.sh ] || bash setup.sh
+# Release images can already contain the SDK even when setup.sh is present.
+if [ ! -x ./scripts/feeds ]; then
+    if [ ! -f ./setup.sh ]; then
+        echo 'OpenWrt SDK is missing scripts/feeds and setup.sh.' >&2
+        exit 1
+    fi
+    # Lazy-init images may default to a mirror that requires authentication.
+    UPSTREAM_URL=https://downloads.openwrt.org bash ./setup.sh
+    if [ ! -x ./scripts/feeds ]; then
+        echo 'OpenWrt SDK setup did not install an executable scripts/feeds.' >&2
+        exit 1
+    fi
+fi
 export FORCE=1
 
 # Load default helper files before scanning our packages. The explicit
