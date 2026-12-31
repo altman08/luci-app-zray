@@ -10,9 +10,7 @@ local GLOBAL = {
 	VPS_EXCLUDE = {}
 }
 
-local xray_version = api.get_app_version("xray")
-
-local xray_min_version = "26.9.9"
+local xray_min_version = "26.12.22"
 
 local function get_domain_excluded()
 	local path = string.format("/etc/%s/rules/domains_excluded", api.c_config)
@@ -159,13 +157,6 @@ function gen_outbound(flag, node, tag, proxy_table)
 			_flag_proxy_tag = proxy_tag,
 			tag = tag,
 			protocol = node.protocol,
-			-- todo: remove mux
-			mux = (node.protocol ~= "masque" and api.compare_versions(xray_version, "<=", "26.11.9")) and {
-				enabled = (node.mux == "1") and true or false,
-				xudpProxyUDP443 = (node.mux == "1" and node.xudp_proxy_udp443 ~= "") and node.xudp_proxy_udp443 or nil,
-				concurrency = (node.mux == "1" and ((node.mux_concurrency) and tonumber(node.mux_concurrency) or -1)) or nil,
-				xudpConcurrency = (node.mux == "1" and ((node.xudp_concurrency) and tonumber(node.xudp_concurrency) or 8)) or nil
-			} or nil,
 			-- 底层传输配置
 			streamSettings = (node.streamSettings or dialer_proxy_tag or node.protocol == "vmess" or node.protocol == "vless" or node.protocol == "socks" or node.protocol == "shadowsocks" or node.protocol == "trojan" or node.protocol == "hysteria" or node.protocol == "http" or node.protocol == "masque") and {
 				sockopt = {
@@ -481,9 +472,8 @@ function gen_outbound(flag, node, tag, proxy_table)
 				reserved = (node.protocol == "wireguard" and node.wireguard_reserved) and node.wireguard_reserved or nil,
 				version = (node.protocol == "hysteria") and 2 or nil,
 				level = 0,
-				multiplex = (node.mux == "1" and (node.protocol == "vless" or node.protocol == "vmess") and api.compare_versions(xray_version, ">", "26.11.9")) and {
+				multiplex = (node.mux == "1" and (node.protocol == "vless" or node.protocol == "vmess")) and {
 					xudpProxyUDP443 = node.xudp_proxy_udp443 ~= "" and node.xudp_proxy_udp443 or nil,
-					-- Legacy Mux uses negative values to disable the corresponding pool; Multiplex uses 0.
 					maxInnerConns = math.max(0, tonumber(node.mux_concurrency) or 0),
 					xudpMaxInnerConns = math.max(0, tonumber(node.xudp_concurrency) or 8)
 				} or nil
@@ -587,7 +577,8 @@ function gen_config_server(node)
 	local settings = nil
 	local routing = nil
 	local outbounds = {
-		{ protocol = "freedom", tag = "direct", settings = { finalRules = {{ action = "allow" }}}}, { protocol = "blackhole", tag = "blocked" }
+		{ protocol = "direct", tag = "direct", settings = { firewall = {{ action = "allow" }}}},
+		{ protocol = "direct", tag = "blocked", settings = { firewall = {{ action = "block", delay = 0, logLevel = "none" }} } }
 	}
 
 	local users = node.users or {}
@@ -747,7 +738,7 @@ function gen_config_server(node)
 		local outbound = nil
 		if node.outbound_node == "_iface" and node.outbound_node_iface then
 			outbound = {
-				protocol = "freedom",
+				protocol = "direct",
 				tag = "outbound",
 				streamSettings = {
 					sockopt = {
@@ -756,7 +747,7 @@ function gen_config_server(node)
 					}
 				},
 				settings = {
-					finalRules = {{ action = "allow" }}
+					firewall = {{ action = "allow" }}
 				}
 			}
 			sys.call(string.format("mkdir -p %s && touch %s/%s", api.TMP_IFACE_PATH, api.TMP_IFACE_PATH, node.outbound_node_iface))
@@ -1205,7 +1196,7 @@ function gen_config(var)
 			end
 
 			if not NO_RUN and run_in_global then
-				api.log("  - 加载 Xray 负载均衡 节点【" .. (_node.remarks or "") .. "】，子节点数量：" .. #(blc_nodes or {}))
+				api.log(2, api.i18n.translatef("Loading Xray load balancing node [%s] with %s child nodes.", (_node.remarks or ""), #(blc_nodes or {})))
 			end
 
 			local valid_nodes = {}
@@ -1268,7 +1259,7 @@ function gen_config(var)
 				strategy = {
 					type = _node.balancingStrategy,
 					settings = {
-						expected = math.max(2, tonumber(_node.expected) or 2),
+						expected = math.max(1, tonumber(_node.expected) or 2),
 						maxRTT = math.max(1, tonumber(_node.maxRTT) or 1) .. "s",
 						tolerance = (function(t)
 							t = math.max(1, tonumber(t) or 10)
@@ -1440,7 +1431,7 @@ function gen_config(var)
 					if node.iface then
 						outbound = {
 							tag = tag,
-							protocol = "freedom",
+							protocol = "direct",
 							streamSettings = {
 								sockopt = {
 									mark = 255,
@@ -1448,7 +1439,7 @@ function gen_config(var)
 								}
 							},
 							settings = {
-								finalRules = {{ action = "allow" }}
+								firewall = {{ action = "allow" }}
 							}
 						}
 						sys.call(string.format("mkdir -p %s && touch %s/%s", api.TMP_IFACE_PATH, api.TMP_IFACE_PATH, node.iface))
@@ -1646,14 +1637,16 @@ function gen_config(var)
 							table.insert(source, w)
 						end)
 					end
+					local network = api.trim(e.network or "")
+					local port = api.trim(e.port or "")
 					local rule = {
 						ruleTag = e.remarks,
 						inboundTag = inbound_tag,
 						outboundTag = outbound_tag,
-						network = e["network"] or "tcp,udp",
+						network = network ~= "" and network or "tcp,udp",
 						source = source,
 						--sourcePort = e["sourcePort"] ~= "" and e["sourcePort"] or nil,
-						port = e["port"] ~= "" and e["port"] or nil,
+						port = port ~= "" and port or nil,
 						protocol = protocols
 					}
 					if domains then
@@ -1668,7 +1661,7 @@ function gen_config(var)
 						_rule.ip = ip
 						table.insert(rules, _rule)
 					end
-					if not domains and not ip and protocols then
+					if not domains and not ip and (network ~= "" or rule.port) then
 						table.insert(rules, rule)
 					end
 				end
@@ -1910,12 +1903,8 @@ function gen_config(var)
 					}
 				},
 				settings = {
-					servers = {
-						{
-							address = dns_socks_address,
-							port = tonumber(dns_socks_port)
-						}
-					}
+					address = dns_socks_address,
+					port = tonumber(dns_socks_port)
 				}
 			})
 		else
@@ -2168,10 +2157,10 @@ function gen_config(var)
 		}
 
 		local direct_outbound = {
-			protocol = "freedom",
+			protocol = "direct",
 			tag = "direct",
 			settings = {
-				finalRules = {{ action = "allow" }}
+				firewall = {{ action = "allow" }}
 			},
 			streamSettings = {
 				sockopt = {
@@ -2187,8 +2176,9 @@ function gen_config(var)
 		end
 
 		local blackhole_outbound = {
-			protocol = "blackhole",
-			tag = "blackhole"
+			protocol = "direct",
+			tag = "blackhole",
+			settings = { firewall = {{ action = "block", delay = 0, logLevel = "none" }} }
 		}
 		if COMMON.default_outbound_tag == "blackhole" then
 			table.insert(outbounds, 1, blackhole_outbound)
@@ -2197,7 +2187,7 @@ function gen_config(var)
 		end
 		for index, value in ipairs(config.outbounds) do
 			local pt = value.protocol
-			local exclude = { blackhole=1, dns=1, freedom=1, loopback=1 }
+			local exclude = { blackhole=1, dns=1, direct=1, loopback=1 }
 			if not value["_flag_proxy_tag"] and value["_id"] and pt and not exclude[pt] and not NO_RUN then
 				sys.call(string.format("echo '%s' >> %s", value["_id"], api.TMP_PATH .. "/direct_node_list"))
 			end
@@ -2280,18 +2270,10 @@ function gen_proto_config(var)
 				security = "none"
 			},
 			settings = {
-				servers = {
-					{
-						address = server_address,
-						port = tonumber(server_port),
-						users = (server_username and server_password) and {
-							{
-								user = server_username,
-								pass = server_password
-							}
-						} or nil
-					}
-				}
+				address = server_address,
+				port = tonumber(server_port),
+				user = (server_username and server_password) and server_username or nil,
+				pass = (server_username and server_password) and server_password or nil
 			}
 		}
 		if outbound then table.insert(outbounds, outbound) end
@@ -2299,10 +2281,10 @@ function gen_proto_config(var)
 
 	-- 额外传出连接
 	table.insert(outbounds, {
-		protocol = "freedom",
+		protocol = "direct",
 		tag = "direct",
 		settings = {
-			finalRules = {{ action = "allow" }}
+			firewall = {{ action = "allow" }}
 		},
 		streamSettings = {
 			sockopt = {mark = 255}

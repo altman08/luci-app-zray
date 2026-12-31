@@ -1,5 +1,7 @@
 # Zray 与 Xray
 
+> 本仓库的 LuCI 应用基于 PassWall，由本仓库独立维护，不是 PassWall 官方发行版。上游品牌及衍生项目声明见 [BRANDING.md](BRANDING.md)。
+
 本源提供轻量级 Zray 客户端，以及 Xray 完整版和精简版的 OpenWrt 软件包。
 
 ## Xray：完整版与精简版
